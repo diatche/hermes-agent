@@ -120,6 +120,82 @@ def get_fallback_chain(config: dict[str, Any] | None) -> list[dict[str, Any]]:
     return chain
 
 
+def select_fallback_chain(
+    config: dict[str, Any] | None, provider: str | None = None, model: str | None = None,
+    *, default_chain: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Select one exact primary's policy; never recursively follow destination policies.
+
+    Omitted identity fields use the configured primary. Both must be known to match. The first
+    matching route replaces (rather than extends) the global/legacy chain, including an empty
+    list. A malformed matching chain fails closed instead of accidentally enabling cloud fallback.
+    ``default_chain`` preserves a caller's legacy chain source when scoped routes are absent.
+    """
+    config = config or {}
+    routes = config.get("fallback_routes")
+    if not isinstance(routes, list) or not routes:
+        return get_fallback_chain(config if default_chain is None else {"fallback_providers": default_chain})
+    primary = config.get("model") or {}
+    if isinstance(primary, str):
+        primary = {"default": primary}
+    if isinstance(primary, dict):
+        provider = provider or primary.get("provider")
+        model = model or primary.get("default") or primary.get("model")
+    identity = _primary_identity(provider, model)
+    for route in routes:
+        if not isinstance(route, dict) or not isinstance(route.get("when"), dict):
+            continue
+        when = route["when"]
+        if not all(identity) or identity != _primary_identity(when.get("provider"), when.get("model")):
+            continue
+        declared = route.get("fallback_providers")
+        if not isinstance(declared, list):
+            logger.warning("Matching fallback route %s/%s requires a fallback_providers list; disabling fallback",
+                           *identity)
+            return []
+        return get_fallback_chain({"fallback_providers": declared})
+    return get_fallback_chain(config)
+
+
+def _primary_identity(provider: Any, model: Any) -> tuple[str, str]:
+    # Same normalization on both sides, including provider-specific wire model spelling.
+    from hermes_cli.models import normalize_provider
+    from hermes_cli.model_normalize import normalize_model_for_provider
+    provider = provider.strip().lower() if isinstance(provider, str) else ""
+    provider = normalize_provider(provider) if provider else ""
+    model = model.strip().lower() if isinstance(model, str) else ""
+    return provider, normalize_model_for_provider(model, provider) if model and provider else model
+
+
+def agent_primary_route(agent: Any) -> tuple[str | None, str | None]:
+    """Use the restoration snapshot while a cached agent is on a fallback destination."""
+    primary = getattr(agent, "_primary_runtime", None)
+    if not isinstance(primary, dict):
+        primary = {}
+    if route := primary.get("fallback_primary_route"):
+        return tuple(route)
+    provider = primary.get("provider") or getattr(agent, "provider", None)
+    requested = primary.get("requested_provider") or getattr(agent, "requested_provider", None)
+    if provider == "custom" and requested and requested != "auto":
+        provider = requested
+    return provider, primary.get("model") or getattr(agent, "model", None)
+
+
+def bind_fallback_primary_route(agent: Any, route: tuple | None) -> None:
+    """Retain startup policy in the restoration snapshot; an explicit model switch replaces it.
+
+    Credential-resolution fallback precedes AIAgent construction, so its actual runtime snapshot
+    names a destination. Keep the original policy identity without altering that runtime's existing
+    restoration/cooldown behavior or recursively following the destination's scoped policy.
+    """
+    primary = getattr(agent, "_primary_runtime", None)
+    if route is None:
+        if isinstance(primary, dict):
+            primary.pop("fallback_primary_route", None)
+        return
+    agent._primary_runtime = {**(primary if isinstance(primary, dict) else {}), "fallback_primary_route": route}
+
+
 def scoped_fallback_chain(
     inherited: list[dict[str, Any]] | None, declared: Any, *, pinned: bool, owner: str,
 ) -> list[dict[str, Any]] | None:

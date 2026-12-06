@@ -1672,7 +1672,7 @@ Notes:
 
 ## Fallback Providers
 
-Configure a chain of backup providers Hermes tries in order when the primary model fails (rate limits, server errors, auth failures). The canonical format is a top-level `fallback_providers:` list:
+Configure a chain of backup providers Hermes tries in order when the primary model fails (rate limits, server errors, auth failures). The default policy is a top-level `fallback_providers:` list. To replace it for one exact primary provider/model (including disabling fallback with `[]`), see [per-primary fallback routes](../user-guide/features/fallback-providers.md#per-primary-fallback-routes). Global example:
 
 ```yaml
 fallback_providers:

@@ -1126,8 +1126,11 @@ def resolve_runtime_with_fallback(config: Optional[Dict[str, Any]], *, requested
         return resolve_runtime_provider(requested=requested, target_model=target_model,
                                         explicit_base_url=explicit_base_url, explicit_api_key=explicit_api_key), None
     except AuthError as primary_exc:
-        from hermes_cli.fallback_config import effective_runtime_provider, get_fallback_chain, resolve_entry_api_key
-        for entry in get_fallback_chain(config):
+        from hermes_cli.fallback_config import effective_runtime_provider, select_fallback_chain, resolve_entry_api_key
+        primary_provider = resolve_requested_provider(requested)
+        if primary_provider == "auto":
+            primary_provider = getattr(primary_exc, "provider", None) or primary_provider
+        for entry in select_fallback_chain(config, primary_provider, target_model):
             provider = (entry.get("provider") or "").strip().lower()
             model = (entry.get("model") or "").strip()
             if not provider or not model:
@@ -1148,6 +1151,8 @@ def resolve_runtime_with_fallback(config: Optional[Dict[str, Any]], *, requested
                 continue
             # Named custom entries resolve to the bare "custom" class; persist the configured identity (#98739).
             runtime["provider"] = effective_runtime_provider(entry, runtime)
+            if (config or {}).get("fallback_routes"):
+                runtime["_fallback_primary_route"] = (primary_provider, target_model)
             # A rate-limit/quota cap is transient (credentials are fine, re-auth cannot help); the log must not
             # mislabel it as an auth failure (#32790).
             logger.warning("Primary provider %s (%s). Falling back to %s/%s",

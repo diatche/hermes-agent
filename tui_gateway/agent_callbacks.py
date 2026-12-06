@@ -328,8 +328,9 @@ def _sync_agent_fallback_with_config(sid: str, session: dict) -> None:
     try:
         from gateway.run import GatewayRunner
         from hermes_cli.config_effective import load_user_config_effective
-        from hermes_cli.fallback_config import get_fallback_chain
-        chain = get_fallback_chain(load_user_config_effective(_active_config_path(), fail_closed=True))
+        from hermes_cli.fallback_config import agent_primary_route, select_fallback_chain
+        chain = select_fallback_chain(
+            load_user_config_effective(_active_config_path(), fail_closed=True), *agent_primary_route(agent))
     except Exception as e:
         logger.warning("fallback chain sync skipped for %s (keeping current chain): %s", sid, e)
         return

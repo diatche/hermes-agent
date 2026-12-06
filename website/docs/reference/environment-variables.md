@@ -941,7 +941,7 @@ fallback_providers:
     model: anthropic/claude-sonnet-4
 ```
 
-The older top-level `fallback_model` single-provider shape is still read for backward compatibility, but new configuration should use `fallback_providers`. For task-specific auxiliary policy, use `auxiliary.<task>.fallback_chain` in `config.yaml`; there is no environment variable equivalent.
+The older top-level `fallback_model` single-provider shape is still read for backward compatibility, but new configuration should use `fallback_providers`. For primary-specific policy, use top-level `fallback_routes: [{when: {provider: ..., model: ...}, fallback_providers: [...]}]`: the first exact normalized provider/model match replaces the global chain, and an empty matching list disables cross-model fallback. Unmatched primaries retain the global/legacy chain. Set the list with `hermes config set fallback_routes '[...]'`; see [Fallback Providers](../user-guide/features/fallback-providers.md#per-primary-fallback-routes) for examples and scope. For task-specific auxiliary policy, use `auxiliary.<task>.fallback_chain` in `config.yaml`; there is no environment variable equivalent.
 
 See [Fallback Providers](../user-guide/features/fallback-providers.md) for full details.
 

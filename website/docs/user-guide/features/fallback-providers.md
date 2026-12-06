@@ -59,6 +59,59 @@ OpenAI-compatible base URL continues to use the compatible client instead.
 `fallback_providers` (plural, list) is the current config shape and supports multiple fallbacks tried in order. `fallback_model` (singular) is the legacy single-fallback key — Hermes still honors it for back-compat, but `hermes fallback` writes the current `fallback_providers` key and migrates legacy config on write. When both are set, `fallback_providers` takes priority.
 :::
 
+### Per-primary fallback routes
+
+Use `fallback_routes` when different primary models need different backup policies:
+
+```yaml
+fallback_routes:
+  - when:
+      provider: openai-codex
+      model: gpt-5.6-sol
+    fallback_providers:
+      - provider: openai
+        model: gpt-5.6-sol
+      - provider: gemini
+        model: gemini-3.1-pro-preview
+  - when:
+      provider: my-local-provider
+      model: private-model
+    fallback_providers: []
+```
+
+Both `when.provider` and `when.model` are required. Hermes matches the **effective primary**
+(after a model/session/channel override), not just the profile's saved default. Matching trims
+whitespace, ignores case, resolves known provider aliases, and normalizes provider-specific model
+spelling (for example, Codex's vendor prefix). It is an exact identity match, not a substring or
+wildcard. Use a named custom provider's configured identity, not the generic `custom` billing class.
+
+- The **first matching route replaces the entire global chain**, including legacy `fallback_model`
+  entries. Its ordered destinations may be any supported provider/model pairs; they need not be
+  the same model or provider as the primary.
+- `fallback_providers: []` disables cross-model fallback for that primary. Normal retries and
+  same-provider credential-pool rotation still apply.
+- Without a match, the global `fallback_providers` plus distinct legacy `fallback_model` entries
+  retain their existing order and behavior. A matching route with a malformed/missing chain
+  disables fallback with a warning rather than unexpectedly enabling the global chain.
+- Destination policies are not followed recursively. Existing backend-skip rules, cooldowns,
+  retries and next-turn primary restoration are unchanged.
+- Routes apply to CLI, messaging, Desktop/TUI and unpinned cron jobs. Cron-wide model/provider
+  defaults select their own route. Unpinned delegated children inherit the parent's selected
+  chain unless `delegation.fallback_providers` overrides it. Explicit job/child pins keep the
+  existing no-inherited-fallback behavior. Auxiliary-task fallback settings remain independent.
+
+Set the routes without hand-editing YAML (the command replaces the whole route list):
+
+```bash
+hermes config set fallback_routes '[{"when":{"provider":"my-local-provider","model":"private-model"},"fallback_providers":[]}]'
+hermes config get fallback_routes
+```
+
+`hermes fallback add/list/remove/clear` and the graphical fallback manager continue to manage
+**only the global chain**; they do not erase scoped routes. Use `hermes config set fallback_routes
+'[]'` to remove all scoped policies. Configuration is profile-local and existing chats adopt edits
+at turn boundaries; an active fallback cooldown is not interrupted by a policy edit.
+
 ### Supported Providers
 
 | Provider | Value | Requirements |

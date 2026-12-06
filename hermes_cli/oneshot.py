@@ -19,7 +19,6 @@ from pathlib import Path
 from typing import Optional
 
 from gateway.session_context import declare_stateless_channel
-from hermes_cli.fallback_config import get_fallback_chain
 
 _ALL_TOOLSETS = {"all", "*"}
 
@@ -533,6 +532,10 @@ def _run_agent(
         explicit_base_url=choice.base_url,
         explicit_api_key=choice.api_key,
     )
+    from hermes_cli.fallback_config import effective_runtime_provider, select_fallback_chain
+    primary_provider = choice.provider if fallback_entry is not None else effective_runtime_provider(runtime, runtime)
+    fallback_chain = select_fallback_chain(
+        cfg, *(runtime.pop("_fallback_primary_route", None) or (primary_provider, choice.model)))
     if fallback_entry is not None:
         # The chosen entry names the model that will be sent; the primary's stored api_mode no longer applies.
         choice = dataclasses.replace(choice, model=fallback_entry["model"], provider=runtime.get("provider"),
@@ -584,7 +587,7 @@ def _run_agent(
             session_db=session_db,
             session_id=resume_sid,
             credential_pool=runtime.get("credential_pool"),
-            fallback_model=get_fallback_chain(cfg) or None,
+            fallback_model=fallback_chain or None,
             ephemeral_system_prompt=skills_prompt,
             reasoning_config=reasoning_config,
             # The only interactive callback wired: no user sits at a terminal. Sudo prompts gate on

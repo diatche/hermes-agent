@@ -367,7 +367,13 @@ class CLIAgentSetupMixin:
         from hermes_cli.runtime_provider import resolve_runtime_provider
         if not isinstance(primary_exc, AuthError):
             return None
-        _fb_chain = self._fallback_model if isinstance(self._fallback_model, list) else []
+        from hermes_cli.config_effective import load_user_config_effective
+        from hermes_cli.fallback_config import select_fallback_chain
+        primary_provider = (getattr(primary_exc, "provider", None)
+                            if self.requested_provider == "auto" else self.requested_provider)
+        _fb_chain = select_fallback_chain(
+            load_user_config_effective(), primary_provider, self.model,
+            default_chain=self._fallback_model if isinstance(self._fallback_model, list) else [])
         for _fb in _fb_chain:
             _fb_provider = (_fb.get("provider") or "").strip().lower()
             _fb_model = (_fb.get("model") or "").strip()
@@ -392,6 +398,7 @@ class CLIAgentSetupMixin:
                 render_notification(
                     lambda: _cprint(f"⚠️  {_why} — switching to fallback: {_fb_provider} / {_fb_model}"),
                     platform="cli")
+                self._fallback_primary_route = (primary_provider, self.model)
                 self.requested_provider = _fb_provider
                 self.model = _fb_model
                 # reasoning_config follows the swap in _ensure_runtime_credentials (the only caller).
@@ -651,6 +658,12 @@ class CLIAgentSetupMixin:
         try:
             runtime = runtime_override or _current_runtime(self)
             effective_model = model_override or self.model
+            from hermes_cli.config_effective import load_user_config_effective
+            from hermes_cli.fallback_config import bind_fallback_primary_route, effective_runtime_provider, select_fallback_chain
+            fallback_primary = getattr(self, "_fallback_primary_route", None)
+            self._fallback_model = select_fallback_chain(
+                load_user_config_effective(), *(fallback_primary or (effective_runtime_provider(runtime, runtime), effective_model)),
+                default_chain=self._fallback_model if isinstance(self._fallback_model, list) else [])
             # -q never builds the prompt_toolkit app, so the clarify modal can't be
             # answered — answer headless instead of polling until clarify_timeout.
             single_query_mode = getattr(self, "_single_query_mode", False)
@@ -696,6 +709,8 @@ class CLIAgentSetupMixin:
                 tool_gen_callback=self._on_tool_gen_start if self.streaming_enabled else None,
                 notice_callback=self._on_notice, notice_clear_callback=self._on_notice_clear,
                 reaction_callback=self._on_reaction)
+            bind_fallback_primary_route(self.agent, fallback_primary)
+            self._fallback_primary_route = None
             # Reference for atexit memory-provider shutdown: ``_run_cleanup`` in cli.py
             # reads ``cli._active_agent_ref``, so this MUST write the ``cli`` module's
             # global — a ``global`` statement here would bind this module's namespace.

@@ -2288,7 +2288,17 @@ def _resolve_runtime_with_fallback(resolve_kwargs: dict | None = None) -> _Runti
     try:
         return _RuntimeFallbackResolution(resolve_runtime_provider(**(resolve_kwargs or {})), None, False)
     except AuthError as primary_exc:
-        for entry in _load_fallback_model() or []:
+        from hermes_cli.fallback_config import select_fallback_chain
+        from hermes_cli.runtime_provider import resolve_requested_provider
+        kwargs = resolve_kwargs or {}
+        primary_provider = resolve_requested_provider(kwargs.get("requested"))
+        if primary_provider == "auto":
+            primary_provider = getattr(primary_exc, "provider", None) or primary_provider
+        cfg = _load_cfg()
+        chain = select_fallback_chain(
+            cfg, primary_provider, kwargs.get("target_model"),
+            default_chain=_load_fallback_model() or [])
+        for entry in chain:
             fb_provider = str(entry.get("provider") or "").strip() if isinstance(entry, dict) else ""
             fb_model = str(entry.get("model") or "").strip() if isinstance(entry, dict) else ""
             if not fb_provider or not fb_model:
@@ -2303,6 +2313,8 @@ def _resolve_runtime_with_fallback(resolve_kwargs: dict | None = None) -> _Runti
                 # Named custom entries resolve to the bare "custom" billing class; keep the configured
                 # identity so the session/UI shows the provider name, matching the manual-switch path (#98739).
                 runtime["provider"] = effective_runtime_provider(entry, runtime)
+                if cfg.get("fallback_routes"):
+                    runtime["_fallback_primary_route"] = (primary_provider, kwargs.get("target_model"))
                 from hermes_cli.auth import primary_failure_wording
                 logging.getLogger(__name__).warning(
                     "Primary %s (%s), falling back to %s model %s",
@@ -2351,6 +2363,8 @@ def _resolve_agent_model_runtime(model_override, provider_override) -> tuple[str
         # ``model: <id>`` (string shorthand) names no provider.
         cfg_model = _load_cfg().get("model")
         primary_provider = requested_provider or (cfg_model.get("provider") if isinstance(cfg_model, dict) else None)
+        if _load_cfg().get("fallback_routes"):
+            resolution.runtime.setdefault("_fallback_primary_route", (primary_provider, model))
         resolution.runtime["_fallback_notice"] = pre_agent_fallback_notice(
             primary_provider, model, resolution.runtime.get("provider"), resolution.selected_model)
         return resolution.selected_model, resolution.runtime
@@ -2443,6 +2457,11 @@ def _make_agent(
     system_prompt = _startup_system_prompt(cfg, session_id or key)
     model, runtime = _resolve_agent_model_runtime(model_override, provider_override)
     fallback_notice = runtime.pop("_fallback_notice", None)
+    from hermes_cli.fallback_config import bind_fallback_primary_route, effective_runtime_provider, select_fallback_chain
+    fallback_primary = runtime.pop("_fallback_primary_route", None)
+    fallback_chain = select_fallback_chain(
+        cfg, *(fallback_primary or (effective_runtime_provider(runtime, runtime), model)),
+        default_chain=_load_fallback_model() or [])
     _pr = _load_provider_routing()
     platform = _resolve_agent_platform(platform_override)
     ignore_rules = is_truthy_value(os.environ.get("HERMES_IGNORE_RULES"))
@@ -2470,11 +2489,12 @@ def _make_agent(
         session_db=session_db if session_db is not None else _get_db(), ephemeral_system_prompt=system_prompt or None,
         checkpoints_enabled=is_truthy_value(os.environ.get("HERMES_TUI_CHECKPOINTS")),
         pass_session_id=is_truthy_value(os.environ.get("HERMES_TUI_PASS_SESSION_ID")),
-        skip_context_files=ignore_rules, skip_memory=ignore_rules, fallback_model=_load_fallback_model(),
+        skip_context_files=ignore_rules, skip_memory=ignore_rules, fallback_model=fallback_chain,
         **_agent_cbs(sid))
     if context_cwd_is_launch_artifact is None:
         context_cwd_is_launch_artifact = _context_cwd_is_launch_artifact(session)
     agent._context_cwd_is_launch_artifact = bool(context_cwd_is_launch_artifact)
+    bind_fallback_primary_route(agent, fallback_primary)
     if fallback_notice:
         # Emitted once on the first successful reply via _emit_pending_fallback_notice -> status_callback.
         agent._pending_fallback_notice = fallback_notice

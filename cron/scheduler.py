@@ -40,7 +40,7 @@ from cron.env_settings import cron_env_setting
 from hermes_cli._subprocess_compat import windows_hide_flags
 from hermes_cli.config import (
     load_config, load_config_readonly)
-from hermes_cli.fallback_config import get_fallback_chain, scoped_fallback_chain
+from hermes_cli.fallback_config import scoped_fallback_chain
 from hermes_time import now as _hermes_now, safe_strftime
 from agent.interrupt_compat import request_hard_interrupt
 from agent.delegation_context import (
@@ -105,7 +105,7 @@ def _job_route_pinned(job: dict) -> bool:
     return any(isinstance(job.get(k), str) and job[k].strip() for k in ("provider", "model", "base_url"))
 
 
-def _job_fallback_chain(job: dict, cfg: Any) -> Optional[list]:
+def _job_fallback_chain(job: dict, cfg: Any, *, provider=None, model=None) -> Optional[list]:
     """The fallback chain this job may walk, at credential resolution AND mid-run (#100437).
 
     A pinned job never borrows the global ``fallback_providers`` chain, the same rule a pinned
@@ -113,8 +113,13 @@ def _job_fallback_chain(job: dict, cfg: Any) -> Optional[list]:
     provider and usually a different model, which is exactly what the pin ruled out. Same-provider
     credential-pool rotation is not the chain and still applies. Unpinned jobs inherit the chain.
     """
+    from hermes_cli.fallback_config import select_fallback_chain
+    cron_cfg = (cfg or {}).get("cron") or {}
+    if not isinstance(cron_cfg, dict):
+        cron_cfg = {}
     return scoped_fallback_chain(
-        get_fallback_chain(cfg), None, pinned=_job_route_pinned(job), owner="cron job")
+        select_fallback_chain(cfg, provider or cron_cfg.get("model_provider"), model or cron_cfg.get("model")),
+        None, pinned=_job_route_pinned(job), owner="cron job")
 
 
 def _fallback_chain_phrase(job: Optional[dict] = None) -> str:
@@ -130,7 +135,7 @@ def _fallback_chain_phrase(job: Optional[dict] = None) -> str:
         )
     try:
         cfg = load_config() or {}
-        chain = get_fallback_chain(cfg)
+        chain = _job_fallback_chain(job or {}, cfg)
     except Exception:
         return "No backup provider succeeded either."
     if chain:
@@ -1746,7 +1751,10 @@ def _resolve_job_runtime(job: dict, job_id: str, jc: _CronJobConfig) -> tuple[di
         if not (is_auth or is_transient_net):
             raise RuntimeError(format_runtime_provider_error(resolve_exc)) from resolve_exc
 
-        chain = _job_fallback_chain(job, jc.cfg) or []
+        primary_provider = requested or (jc.model_cfg.get("provider") if isinstance(jc.model_cfg, dict) else None)
+        if primary_provider == "auto":
+            primary_provider = getattr(resolve_exc, "provider", None)
+        chain = _job_fallback_chain(job, jc.cfg, provider=primary_provider, model=model) or []
         logger.warning(
             "Job '%s': primary provider resolve failed (%s: %s), %s",
             job_id, "auth" if is_auth else "transient network", resolve_exc,
@@ -1778,6 +1786,8 @@ def _resolve_job_runtime(job: dict, job_id: str, jc: _CronJobConfig) -> tuple[di
                 # Delivered with the job output (#74349): a cron agent has no status rail, so the
                 # switch would otherwise stay in the scheduler log only. run_job pops it.
                 from hermes_cli.fallback_config import pre_agent_fallback_notice
+                if jc.cfg.get("fallback_routes"):
+                    runtime["_fallback_primary_route"] = (primary_provider, model)
                 runtime["_fallback_notice"] = pre_agent_fallback_notice(
                     requested or (jc.model_cfg.get("provider") if isinstance(jc.model_cfg, dict) else ""),
                     model, runtime.get("provider"), fb_model)
@@ -2389,7 +2399,11 @@ def _resolve_cron_agent_setup(job: dict, job_id: str, job_name: str, jc) -> _Cro
     )
     # Mid-run provider ladder: same rule as resolution above, so a pinned job cannot be swapped
     # onto the global chain by a 5xx/429 either.
-    setup.fallback_model = _job_fallback_chain(job, _cfg)
+    from hermes_cli.fallback_config import effective_runtime_provider
+    fallback_primary = setup.runtime.pop("_fallback_primary_route", None) or (
+        effective_runtime_provider(setup.runtime, setup.runtime), jc.model)
+    setup.fallback_model = _job_fallback_chain(
+        job, _cfg, provider=fallback_primary[0], model=fallback_primary[1])
     setup.credential_pool = _load_credential_pool(setup.runtime, job_id)
     # MCP servers must be registered before AIAgent is constructed.
     _init_cron_mcp_tools(job_id)

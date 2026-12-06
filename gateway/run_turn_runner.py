@@ -7,6 +7,8 @@ keeps intercepting them at call time.
 
 from __future__ import annotations
 
+from hermes_cli.fallback_config import effective_runtime_provider
+
 import asyncio
 import dataclasses
 import json
@@ -1392,7 +1394,9 @@ class TurnRunner:
         ctx = self._ctx
         runner = self._runner
         src = ctx.source
-        return ctx.AIAgent(
+        fallback_primary = turn_route.get("fallback_primary") or (
+            effective_runtime_provider(turn_route["runtime"], turn_route["runtime"]), turn_route["model"])
+        agent = ctx.AIAgent(
             model=turn_route["model"], **turn_route["runtime"], **_checkpoint_agent_kwargs(ctx.user_config),
             max_iterations=max_iterations, quiet_mode=True, verbose_logging=False,
             enabled_toolsets=ctx.enabled_toolsets, disabled_toolsets=ctx.disabled_toolsets,
@@ -1410,11 +1414,15 @@ class TurnRunner:
             session_db=getattr(runner._session_db, "_db", runner._session_db),
             # Reload from disk — do not reuse the startup snapshot.
             # See #60955.
-            fallback_model=self._runner._refresh_fallback_model(),
+            fallback_model=self._runner._refresh_fallback_model(
+                provider=fallback_primary[0], model=fallback_primary[1]),
             skip_context_files=skip_context_files,
             # Keep the persona even with minimal context: soul identity is one small file.
             load_soul_identity=True,
         )
+        from hermes_cli.fallback_config import bind_fallback_primary_route
+        bind_fallback_primary_route(agent, turn_route.get("fallback_primary"))
+        return agent
 
     def _resolve_turn_agent(self, turn_route, platform_key, combined_ephemeral, max_iterations, reasoning_config, pr):
         """Reuse this session's cached AIAgent (frozen system prompt + tool schemas → prompt cache
@@ -1439,7 +1447,12 @@ class TurnRunner:
         # (disk I/O under the lock stalls the idle-sweep watcher and Discord heartbeats). A chain
         # configured after caching must reach the next turn; per-session serialization keeps it safe.
         if found.reused and agent is not None:
-            self._runner._apply_fallback_chain_to_agent(agent, runner._refresh_fallback_model())
+            from hermes_cli.fallback_config import bind_fallback_primary_route
+            primary_provider, primary_model = turn_route.get("fallback_primary") or (
+                effective_runtime_provider(turn_route["runtime"], turn_route["runtime"]), turn_route["model"])
+            self._runner._apply_fallback_chain_to_agent(
+                agent, runner._refresh_fallback_model(provider=primary_provider, model=primary_model))
+            bind_fallback_primary_route(agent, turn_route.get("fallback_primary"))
         if found.evicted is not None:
             self._release_evicted_agent(found.evicted)
         if agent is None:

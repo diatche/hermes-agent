@@ -27,7 +27,6 @@ from gateway.restart import (
 from gateway.session import SessionSource
 from gateway.session_state import SERVICE_TIER_UNSET as _SERVICE_TIER_UNSET
 from hermes_cli.config import cfg_get, resolve_ephemeral_system_prompt_from_config
-from hermes_cli.fallback_config import get_fallback_chain
 from utils import is_truthy_value
 
 if TYPE_CHECKING:  # string annotations only; never imported at runtime (cycle)
@@ -509,18 +508,19 @@ class GatewayConfigLoadersMixin:
         from gateway.run import _load_gateway_config
         try:
             # Canonical gateway loader (fail-open): managed overlay + ${VAR} expansion apply here too.
-            return get_fallback_chain(_load_gateway_config()) or None
+            from hermes_cli.fallback_config import select_fallback_chain
+            return select_fallback_chain(_load_gateway_config()) or None
         except Exception:
             return None
 
-    def _refresh_fallback_model(self) -> list | None:
+    def _refresh_fallback_model(self, *, provider=None, model=None) -> list | None:
         """Re-read fallback_providers from disk for the next agent create/reuse.
 
         Lets a chain edited after startup reach messaging sessions (cron already re-reads per job).
         A TRANSIENT read/parse failure (user mid-edit, non-atomic write) keeps the last known-good
         chain; only a successful read that genuinely lacks the key clears it.
 
-        Cron already does this per job via ``get_fallback_chain``; the gateway previously froze
+        Cron already does this per job via ``select_fallback_chain``; the gateway previously froze
         ``self._fallback_model`` at process start, so a chain configured (or changed) after ``hermes
         gateway`` was running never reached messaging sessions even though the same process's cron jobs fell
         back correctly. Fixes #60955.
@@ -536,6 +536,8 @@ class GatewayConfigLoadersMixin:
         if by_home is None:
             by_home = self._fallback_model_by_home = {}
         home_key = hermes_home_key(home)
+        if provider is not None or model is not None:
+            home_key = (home_key, provider, model)
         try:
             from hermes_cli.config_effective import load_user_config_effective
             cfg_path = home / "config.yaml"
@@ -547,9 +549,10 @@ class GatewayConfigLoadersMixin:
             cfg = load_user_config_effective(cfg_path, fail_closed=True)
         except Exception:
             logger.debug("fallback_providers refresh: config.yaml read failed; keeping last known-good chain", exc_info=True)
-            self._fallback_model = by_home.get(home_key, self._fallback_model)
+            self._fallback_model = by_home.get(home_key)
             return self._fallback_model
-        by_home[home_key] = self._fallback_model = get_fallback_chain(cfg) or None
+        from hermes_cli.fallback_config import select_fallback_chain
+        by_home[home_key] = self._fallback_model = select_fallback_chain(cfg, provider, model) or None
         return self._fallback_model
 
     @staticmethod

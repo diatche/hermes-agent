@@ -5,6 +5,8 @@ are imported lazily inside method bodies (import cycle) so ``patch("gateway.run.
 
 from __future__ import annotations
 
+from hermes_cli.fallback_config import effective_runtime_provider
+
 import logging
 from typing import TYPE_CHECKING
 import asyncio
@@ -178,6 +180,9 @@ class GatewayTurnMixin:
             _credential_pool_for_provider, _get_channel_override, _resolve_gateway_model,
             _resolve_runtime_agent_kwargs, _resolve_runtime_agent_kwargs_for_provider,
         )
+        if user_config is None:
+            from gateway.run import _load_gateway_config
+            user_config = _load_gateway_config()
         skey = self._resolve_session_key_or_none(source, session_key)
         # Every exit path starts clean: the /model-override fast path returns before the pop below,
         # and hygiene/inbound callers resolve without a turn runner consuming the stash — a stale
@@ -223,50 +228,84 @@ class GatewayTurnMixin:
                 ][:5] or "[]",
             )
 
-        runtime_kwargs, unavailable_override = None, None
-        if override and override.get("provider"):
-            try:
-                runtime_kwargs = _resolve_runtime_agent_kwargs_for_provider(
-                    override["provider"], target_model=override.get("model") or None)
-            except Exception as exc:
-                # Layering the override on the default runtime sent its model to the default provider's
-                # endpoint (openai-codex on the Nous URL). Run this turn on the whole default route and say
-                # so; the persisted override is kept, so the next turn retries it.
-                logger.warning("Session /model override provider %s unavailable: %s", override["provider"], exc)
-                unavailable_override, override = override, None
-        if runtime_kwargs is None:
-            runtime_kwargs = _resolve_runtime_agent_kwargs()
-        # Private notice metadata must never reach an ``AIAgent(**runtime_kwargs)`` spread; the turn
-        # runner surfaces it through the agent's one-shot fallback notice (#74349).
-        self._pre_agent_fallback_notice = runtime_kwargs.pop("_fallback_notice", None)
-        runtime_model = runtime_kwargs.pop("model", None)
-        if runtime_model:
-            logger.info("Runtime provider supplied explicit model override: %s -> %s", model, runtime_model)
-            model = runtime_model
-        if unavailable_override and not self._pre_agent_fallback_notice:
+        if user_config and user_config.get("fallback_routes"):
+            # Resolve the effective route BEFORE credentials: a private session/channel primary
+            # must not escape to the global primary merely because its login is unavailable.
+            from hermes_cli.runtime_provider import resolve_runtime_with_fallback
+            from gateway.run import _runtime_agent_kwargs
             from hermes_cli.fallback_config import pre_agent_fallback_notice
-            self._pre_agent_fallback_notice = pre_agent_fallback_notice(
-                unavailable_override["provider"], unavailable_override.get("model"), runtime_kwargs.get("provider"), model)
+            primary_cfg = user_config.get("model") or {}
+            provider = primary_cfg.get("provider") if isinstance(primary_cfg, dict) else None
+            scoped_model = model
+            cfg = getattr(self, "config", None)
+            if cfg and source is not None:
+                channel = _get_channel_override(
+                    cfg, source.platform, str(source.chat_id or ""),
+                    thread_id=getattr(source, "thread_id", None), parent_id=getattr(source, "parent_chat_id", None))
+                if channel:
+                    scoped_model = channel.model or scoped_model
+                    provider = channel.provider or provider
+            if override:
+                scoped_model = override.get("model") or scoped_model
+                provider = effective_runtime_provider(override, override) or provider
+            fallback_primary = (provider, scoped_model)
+            runtime, entry = resolve_runtime_with_fallback(
+                user_config, requested=provider, target_model=scoped_model,
+                explicit_base_url=override.get("base_url") if override else None)
+            if entry is not None:
+                self._pre_agent_fallback_notice = pre_agent_fallback_notice(
+                    provider, scoped_model, runtime.get("provider"), entry["model"])
+                scoped_model = entry["model"]
+            kwargs = {**_runtime_agent_kwargs(runtime), "capabilities": dict(runtime.get("capabilities") or {})}
+            if entry is not None:
+                kwargs["_fallback_primary_route"] = runtime.pop("_fallback_primary_route", None) or fallback_primary
+            model, runtime_kwargs = scoped_model, kwargs
 
-        cfg = getattr(self, "config", None)  # getattr: bare object.__new__ test runners
-        if cfg and source is not None:
-            ch = _get_channel_override(
-                cfg, source.platform, str(source.chat_id) if source.chat_id else "",
-                thread_id=str(source.thread_id) if getattr(source, "thread_id", None) else None,
-                parent_id=str(source.parent_chat_id) if getattr(source, "parent_chat_id", None) else None,
-            )
-            if ch:
-                if ch.model:
-                    model = ch.model
-                if ch.provider:
-                    runtime_kwargs = _resolve_runtime_agent_kwargs_for_provider(ch.provider, target_model=model or None)
-                    ch_runtime_model = runtime_kwargs.pop("model", None)
-                    # Adopt the provider's bundled model only when the override named none.
-                    if ch_runtime_model and not ch.model:
-                        model = ch_runtime_model
+        else:
+            runtime_kwargs, unavailable_override = None, None
+            if override and override.get("provider"):
+                try:
+                    runtime_kwargs = _resolve_runtime_agent_kwargs_for_provider(
+                        override["provider"], target_model=override.get("model") or None)
+                except Exception as exc:
+                    # Layering the override on the default runtime sent its model to the default provider's
+                    # endpoint (openai-codex on the Nous URL). Run this turn on the whole default route and say
+                    # so; the persisted override is kept, so the next turn retries it.
+                    logger.warning("Session /model override provider %s unavailable: %s", override["provider"], exc)
+                    unavailable_override, override = override, None
+            if runtime_kwargs is None:
+                runtime_kwargs = _resolve_runtime_agent_kwargs()
+            # Private notice metadata must never reach an ``AIAgent(**runtime_kwargs)`` spread; the turn
+            # runner surfaces it through the agent's one-shot fallback notice (#74349).
+            self._pre_agent_fallback_notice = runtime_kwargs.pop("_fallback_notice", None)
+            runtime_model = runtime_kwargs.pop("model", None)
+            if runtime_model:
+                logger.info("Runtime provider supplied explicit model override: %s -> %s", model, runtime_model)
+                model = runtime_model
+            if unavailable_override and not self._pre_agent_fallback_notice:
+                from hermes_cli.fallback_config import pre_agent_fallback_notice
+                self._pre_agent_fallback_notice = pre_agent_fallback_notice(
+                    unavailable_override["provider"], unavailable_override.get("model"), runtime_kwargs.get("provider"), model)
 
-        if override and skey:
-            model, runtime_kwargs = self._apply_session_model_override(skey, model, runtime_kwargs)
+            cfg = getattr(self, "config", None)  # getattr: bare object.__new__ test runners
+            if cfg and source is not None:
+                ch = _get_channel_override(
+                    cfg, source.platform, str(source.chat_id) if source.chat_id else "",
+                    thread_id=str(source.thread_id) if getattr(source, "thread_id", None) else None,
+                    parent_id=str(source.parent_chat_id) if getattr(source, "parent_chat_id", None) else None,
+                )
+                if ch:
+                    if ch.model:
+                        model = ch.model
+                    if ch.provider:
+                        runtime_kwargs = _resolve_runtime_agent_kwargs_for_provider(ch.provider, target_model=model or None)
+                        ch_runtime_model = runtime_kwargs.pop("model", None)
+                        # Adopt the provider's bundled model only when the override named none.
+                        if ch_runtime_model and not ch.model:
+                            model = ch_runtime_model
+
+            if override and skey:
+                model, runtime_kwargs = self._apply_session_model_override(skey, model, runtime_kwargs)
 
         # Provider resolved but no model.default (`hermes auth add` without `hermes model`): use the
         # provider's first catalog model.
@@ -326,6 +365,8 @@ class GatewayTurnMixin:
                 runtime["api_mode"], runtime["command"], tuple(runtime["args"]),
             ),
         }
+        if fallback_primary := runtime_kwargs.get("_fallback_primary_route"):
+            route["fallback_primary"] = fallback_primary
         if getattr(self, "_service_tier", None) != "priority":
             # None / auto / cold: the bounded window is applied per request by agent.fast_mode.
             route["request_overrides"] = base_request_overrides
@@ -2479,6 +2520,8 @@ class GatewayTurnMixin:
                     logger.warning("Background task vision enrichment failed: %s", e)
 
             def run_sync():
+                fallback_primary = turn_route.get("fallback_primary") or (
+                    effective_runtime_provider(turn_route["runtime"], turn_route["runtime"]), turn_route["model"])
                 agent = AIAgent(
                     model=turn_route["model"],
                     **turn_route["runtime"],
@@ -2505,8 +2548,11 @@ class GatewayTurnMixin:
                     session_db=getattr(self._session_db, "_db", self._session_db),
                     # Reload from disk — do not reuse the startup snapshot.
                     # See #60955.
-                    fallback_model=self._refresh_fallback_model(),
+                    fallback_model=self._refresh_fallback_model(
+                        provider=fallback_primary[0], model=fallback_primary[1]),
                 )
+                from hermes_cli.fallback_config import bind_fallback_primary_route
+                bind_fallback_primary_route(agent, turn_route.get("fallback_primary"))
                 try:
                     return agent.run_conversation(user_message=enriched_prompt, task_id=task_id)
                 finally:
