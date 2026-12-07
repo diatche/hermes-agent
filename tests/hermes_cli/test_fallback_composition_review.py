@@ -230,8 +230,8 @@ def test_alias_cache_and_admission_are_profile_local(tmp_path, monkeypatch):
     assert runner._refresh_fallback_model(provider="lan", model="private") == BACKUPS
     (a / "config.yaml").write_text("fallback_routes: [")
     assert runner._refresh_fallback_model(provider="custom:lan", model="private") == BACKUPS
-    # Same normalized identity indexes one cached route, rather than one slot per alias.
-    assert len(runner._fallback_model_by_home) == 1
+    # Both aliases resolve from a single home snapshot.
+    assert len(runner._fallback_admission_by_home) == 1
     assert hermes_home_key(a) in runner._fallback_admission_by_home
     from gateway.run_config_loaders import fallback_admission_config
     assert fallback_admission_config(runner, {})["fallback_routes"] == cfg["fallback_routes"]

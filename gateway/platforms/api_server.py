@@ -2107,10 +2107,11 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                         "No model configured — defaulting to %s for provider %s",
                         model, runtime_kwargs["provider"])
         # Keyed by gateway_session_key only (session_id is per-request -> unbounded growth).
+        from gateway.run_config_loaders import last_model_wildcard_key
         _resolved_key = gateway_session_key or ""
         if not model:
             _recovered = (self._last_resolved_model.get(_resolved_key)
-                          or self._last_resolved_model.get("*"))
+                          or self._last_resolved_model.get(last_model_wildcard_key()))
             if _recovered and _recovered != self._model_name:
                 logger.warning(
                     "Empty model resolved for session=%s — recovering "
@@ -2121,7 +2122,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         elif model != self._model_name:
             if _resolved_key:
                 self._last_resolved_model[_resolved_key] = model
-            self._last_resolved_model["*"] = model
+            self._last_resolved_model[last_model_wildcard_key()] = model
         return model
 
     def _select_agent_runtime(
@@ -2198,7 +2199,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 logger.debug(
                     "api_server request selection applied: model=%s provider=%s route_provider=%s request_provider=%s",
                     model, runtime_kwargs.get("provider"), route_provider or "", request_provider or "")
-        model = self._recover_or_record_model(model, runtime_kwargs, gateway_session_key)
+        if resolve_credentials or runtime_kwargs.get("provider") != "auto":
+            model = self._recover_or_record_model(model, runtime_kwargs, gateway_session_key)
         return model, session_override, request_model, request_provider
 
     def _create_agent(
@@ -2253,13 +2255,17 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             from hermes_cli.fallback_config import effective_runtime_provider
             from gateway.run import _runtime_agent_kwargs
             fallback_primary = (effective_runtime_provider(runtime_kwargs, runtime_kwargs), model)
+            from gateway.run_config_loaders import last_model_wildcard_key
             try:
                 runtime, entry = resolve_runtime_with_fallback(
                     {} if confirmed_runtime_lock else user_config,
                     requested=fallback_primary[0], target_model=model,
                     explicit_base_url=runtime_kwargs.get("base_url"),
-                    explicit_api_key=runtime_kwargs.get("api_key"))
-            except RuntimeError as exc:
+                    explicit_api_key=runtime_kwargs.get("api_key"),
+                    last_good_model=(self._last_resolved_model.get(gateway_session_key) or
+                                     self._last_resolved_model.get(last_model_wildcard_key())),
+                    require_policy_match=bool(request_provider and not session_override and not session_model))
+            except (RuntimeError, ValueError) as exc:
                 raise _ProviderAuthResolutionError(str(exc)) from exc
             primary_fields = runtime_kwargs
             runtime_kwargs = _runtime_agent_kwargs(runtime)
@@ -2272,7 +2278,9 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 # Billing class comes from resolution; requested identity comes from selection.
                 runtime_kwargs["provider"] = runtime.get("provider")
                 if fallback_primary[0] == "auto":
+                    model = self._recover_or_record_model(model, runtime, gateway_session_key)
                     fallback_primary = (effective_runtime_provider(runtime, runtime), model)
+                    runtime_kwargs["requested_provider"] = fallback_primary[0]
         enabled_toolsets = sorted(_get_platform_tools(user_config, "api_server"))
         # Same gate the messaging gateway and TUI apply: ``display.interim_assistant_messages``
         # off means no callback is installed, so mid-turn commentary never leaves the agent.

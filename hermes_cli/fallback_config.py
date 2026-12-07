@@ -120,6 +120,16 @@ def get_fallback_chain(config: dict[str, Any] | None) -> list[dict[str, Any]]:
     return chain
 
 
+def current_cli_fallback_chain(primary, last_selected):
+    """A successful read (including rule removal) supersedes the shell's last selection."""
+    from hermes_cli.config_effective import load_user_config_effective
+    try:
+        config = load_user_config_effective(fail_closed=True)
+    except Exception:
+        return get_fallback_chain({"fallback_providers": last_selected})
+    return select_fallback_chain(config, *primary)
+
+
 def select_fallback_chain(
     config: dict[str, Any] | None, provider: str | None = None, model: str | None = None,
     *, default_chain: list[dict[str, Any]] | None = None,

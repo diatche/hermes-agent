@@ -183,7 +183,7 @@ class GatewayTurnMixin:
         if user_config is None:
             from gateway.run import _load_gateway_config
             user_config = _load_gateway_config()
-        from gateway.run_config_loaders import fallback_admission_config
+        from gateway.run_config_loaders import fallback_admission_config, last_model_wildcard_key
         user_config = fallback_admission_config(self, user_config)
         skey = self._resolve_session_key_or_none(source, session_key)
         # Every exit path starts clean: the /model-override fast path returns before the pop below,
@@ -234,7 +234,7 @@ class GatewayTurnMixin:
         if user_config and user_config.get("fallback_routes"):
             # Resolve the effective route BEFORE credentials: a private session/channel primary
             # must not escape to the global primary merely because its login is unavailable.
-            from hermes_cli.runtime_provider import resolve_runtime_with_fallback
+            from hermes_cli.runtime_provider import recover_primary_model, resolve_requested_provider, resolve_runtime_with_fallback
             from gateway.run import _runtime_agent_kwargs
             from hermes_cli.fallback_config import pre_agent_fallback_notice
             primary_cfg = user_config.get("model") or {}
@@ -252,15 +252,13 @@ class GatewayTurnMixin:
                 scoped_model = override.get("model") or scoped_model
                 provider = effective_runtime_provider(override, override) or provider
             # The policy must see the model healthy startup would use, even if auth fails.
-            if not scoped_model and provider:
-                with suppress(Exception):
-                    from hermes_cli.models import get_default_model_for_provider
-                    scoped_model = get_default_model_for_provider(provider)
-            if not scoped_model:
-                prior = self._peek_session_state(skey) if skey else None
-                star = self._peek_session_state("*")
-                scoped_model = ((prior.conversation.last_resolved_model if prior else "")
-                                or (star.conversation.last_resolved_model if star else ""))
+            provider = resolve_requested_provider(provider)
+            last_good = None
+            if not scoped_model or not model:
+                star = self._peek_session_state(last_model_wildcard_key())
+                last_good = ((_override_state.conversation.last_resolved_model if _override_state else "")
+                             or (star.conversation.last_resolved_model if star else ""))
+            scoped_model = recover_primary_model(scoped_model, provider, last_good)
             from hermes_cli.fallback_config import matching_fallback_route
             matched_policy = matching_fallback_route(user_config, provider, scoped_model)
 
@@ -277,7 +275,7 @@ class GatewayTurnMixin:
                 self._pre_agent_fallback_notice = pre_agent_fallback_notice(
                     provider, scoped_model, runtime.get("provider"), entry["model"])
                 scoped_model = entry["model"]
-            kwargs = {**_runtime_agent_kwargs(runtime), "capabilities": dict(runtime.get("capabilities") or {})}
+            kwargs = _runtime_agent_kwargs(runtime)
             if entry is not None:
                 kwargs["_fallback_primary_route"] = runtime.pop("_fallback_primary_route", None) or fallback_primary
             elif override and skey:
@@ -298,7 +296,8 @@ class GatewayTurnMixin:
                     logger.warning("Session /model override provider %s unavailable: %s", override["provider"], exc)
                     unavailable_override, override = override, None
             if runtime_kwargs is None:
-                runtime_kwargs = _resolve_runtime_agent_kwargs()
+                runtime_kwargs = (_resolve_runtime_agent_kwargs(user_config, last_good_model=last_good)
+                                  if user_config.get("fallback_routes") else _resolve_runtime_agent_kwargs())
             # Private notice metadata must never reach an ``AIAgent(**runtime_kwargs)`` spread; the turn
             # runner surfaces it through the agent's one-shot fallback notice (#74349).
             self._pre_agent_fallback_notice = runtime_kwargs.pop("_fallback_notice", None)
@@ -311,6 +310,8 @@ class GatewayTurnMixin:
                 self._pre_agent_fallback_notice = pre_agent_fallback_notice(
                     unavailable_override["provider"], unavailable_override.get("model"), runtime_kwargs.get("provider"), model)
 
+            startup_route = (effective_runtime_provider(runtime_kwargs, runtime_kwargs), model)
+            startup_primary = runtime_kwargs.get("_fallback_primary_route")
             cfg = getattr(self, "config", None)  # getattr: bare object.__new__ test runners
             if cfg and source is not None:
                 ch = _get_channel_override(
@@ -331,6 +332,12 @@ class GatewayTurnMixin:
             if override and skey:
                 model, runtime_kwargs = self._apply_session_model_override(skey, model, runtime_kwargs)
 
+            if startup_primary:
+                if (effective_runtime_provider(runtime_kwargs, runtime_kwargs), model) == startup_route:
+                    runtime_kwargs["_fallback_primary_route"] = startup_primary
+                else:
+                    runtime_kwargs.pop("_fallback_primary_route", None)
+
         # Provider resolved but no model.default (`hermes auth add` without `hermes model`): use the
         # provider's first catalog model.
         if not model and runtime_kwargs.get("provider"):
@@ -346,7 +353,7 @@ class GatewayTurnMixin:
         # the session goes silent — reuse the last model resolved for this session, else process-wide.
         if not model:
             _lr_state = self._peek_session_state(skey) if skey else None
-            _lr_star = self._peek_session_state("*")
+            _lr_star = self._peek_session_state(last_model_wildcard_key())
             _recovered = (
                 (_lr_state.conversation.last_resolved_model if _lr_state else "")
                 or (_lr_star.conversation.last_resolved_model if _lr_star else "")
@@ -362,7 +369,7 @@ class GatewayTurnMixin:
             # Cache the good resolution for future recovery turns.
             if skey:
                 self._session_state(skey).conversation.last_resolved_model = model
-            self._session_state("*").conversation.last_resolved_model = model
+            self._session_state(last_model_wildcard_key()).conversation.last_resolved_model = model
 
         return model, runtime_kwargs
 

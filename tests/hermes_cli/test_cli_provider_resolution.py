@@ -333,7 +333,8 @@ def test_fallback_runtime_resolves_the_fallback_entry_model(monkeypatch, tmp_pat
     home = tmp_path / "hermes"
     home.mkdir()
     (home / "config.yaml").write_text(
-        "model:\n  default: mimo-v2.5-free\n  provider: opencode\n  base_url: https://opencode.ai/zen/v1\n")
+        "model:\n  default: mimo-v2.5-free\n  provider: opencode\n  base_url: https://opencode.ai/zen/v1\n"
+        "fallback_providers: [{provider: opencode-go, model: mimo-v2.5}]\n")
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setenv("OPENCODE_GO_API_KEY", "sk-test-go")
     monkeypatch.setattr("cli._cprint", lambda *a, **k: None, raising=False)
@@ -372,6 +373,7 @@ def test_fallback_runtime_labels_quota_outage_and_bad_credentials_distinctly(mon
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
     printed = []
+    (home / "config.yaml").write_text("fallback_providers: [{provider: custom, model: local-model}]\n")
     monkeypatch.setattr("cli._cprint", printed.append, raising=False)
     monkeypatch.setattr(
         "hermes_cli.runtime_provider.resolve_runtime_provider",
@@ -592,7 +594,7 @@ def test_codex_provider_uses_config_model(monkeypatch):
     [(None, "high"), ("low", "low")],
     ids=["fallback_model_override_applies", "explicit_cli_flag_outranks"],
 )
-def test_startup_fallback_re_resolves_reasoning_for_the_fallback_model(monkeypatch, reasoning_flag, expected_effort):
+def test_startup_fallback_re_resolves_reasoning_for_the_fallback_model(monkeypatch, tmp_path, reasoning_flag, expected_effort):
     """Startup auth fallback swaps the model, so the CLI-level reasoning_config must follow it
     (per-model override for the fallback model, not the launch model's effort); an explicit
     ``--reasoning`` is the user's intent for this run and survives the swap."""
@@ -600,6 +602,8 @@ def test_startup_fallback_re_resolves_reasoning_for_the_fallback_model(monkeypat
     monkeypatch.setattr(cli, "_cprint", lambda *a, **k: None)
     monkeypatch.setitem(cli.CLI_CONFIG, "model", {"default": "primary-model", "provider": "openai-codex"})
     monkeypatch.setitem(cli.CLI_CONFIG, "fallback_providers", [{"provider": "zai", "model": "glm-5.3-flash"}])
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text("fallback_providers: [{provider: zai, model: glm-5.3-flash}]\n")
     monkeypatch.setitem(cli.CLI_CONFIG, "agent", {
         **cli.CLI_CONFIG.get("agent", {}), "reasoning_effort": "medium",
         "reasoning_overrides": {"glm-5.3-flash": "high"}})

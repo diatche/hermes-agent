@@ -41,6 +41,16 @@ DEFAULT_HUMAN_DELAY_RANGE_MS: tuple[int, int] = (800, 2500)
 _BUSY_INPUT_MODES = {"interrupt", "queue", "steer"}
 
 
+def last_model_wildcard_key():
+    """Secondary profiles must not authorize fallback using another home's last model."""
+    from agent.secret_scope import is_multiplex_active
+    if is_multiplex_active():
+        from gateway.run import _gateway_config_home
+        from hermes_constants import hermes_home_key
+        return f"*:{hermes_home_key(_gateway_config_home())}"
+    return "*"
+
+
 def fallback_admission_config(runner, config: dict) -> dict:
     """Keep profile-local policy through fail-open empty reads, before credential admission.
 
@@ -55,7 +65,7 @@ def fallback_admission_config(runner, config: dict) -> dict:
     snapshots = getattr(runner, "_fallback_admission_by_home", None)
     if snapshots is None:
         snapshots = runner._fallback_admission_by_home = {}
-    if not config and snapshots.get(key, {}).get("fallback_routes"):
+    if not config and snapshots.get(key):
         try:
             from hermes_cli.config_effective import load_user_config_effective
             config = load_user_config_effective(home / "config.yaml", fail_closed=True)
@@ -556,36 +566,24 @@ class GatewayConfigLoadersMixin:
         from gateway.run import _gateway_config_home
         from hermes_constants import hermes_home_key
         home = _gateway_config_home()
-        by_home = getattr(self, "_fallback_model_by_home", None)
-        if by_home is None:
-            by_home = self._fallback_model_by_home = {}
         home_key = hermes_home_key(home)
-        from hermes_cli.fallback_config import primary_identity
-        snapshot = getattr(self, "_fallback_admission_by_home", {}).get(home_key, {})
-        def route_key(cfg):
-            return ((home_key, *primary_identity(provider, model, cfg))
-                    if provider is not None or model is not None else home_key)
-        cache_key = route_key(snapshot)
+        from hermes_cli.fallback_config import select_fallback_chain
+        snapshots = getattr(self, "_fallback_admission_by_home", None)
+        if snapshots is None:
+            snapshots = self._fallback_admission_by_home = {}
         try:
             from hermes_cli.config_effective import load_user_config_effective
             cfg_path = home / "config.yaml"
-            if not cfg_path.exists():
-                by_home[cache_key] = self._fallback_model = None
-                return self._fallback_model
+
             # fail_closed: a torn mid-edit write must raise so the per-home last known-good chain
             # below survives, instead of being WIPED by an empty fail-open result.
             cfg = load_user_config_effective(cfg_path, fail_closed=True)
         except Exception:
             logger.debug("fallback_providers refresh: config.yaml read failed; keeping last known-good chain", exc_info=True)
-            self._fallback_model = by_home.get(cache_key)
-            return self._fallback_model
-        from hermes_cli.fallback_config import select_fallback_chain
-        # Preserve config context for aliases when a subsequent refresh cannot read the file.
-        snapshots = getattr(self, "_fallback_admission_by_home", None)
-        if snapshots is None:
-            snapshots = self._fallback_admission_by_home = {}
-        snapshots[home_key] = cfg
-        by_home[route_key(cfg)] = self._fallback_model = select_fallback_chain(cfg, provider, model) or None
+            cfg = snapshots.get(home_key, {})
+        else:
+            snapshots[home_key] = cfg
+        self._fallback_model = select_fallback_chain(cfg, provider, model) or None
         return self._fallback_model
 
     @staticmethod

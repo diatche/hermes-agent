@@ -1107,9 +1107,18 @@ def __getattr__(name):  # PEP 562 — lazy so no import cycles
 # ---- END PLUGIN-COMPAT ----
 
 
+def recover_primary_model(model, provider, last_good=None):
+    """Fill a missing policy model only after the effective provider is known."""
+    if model or provider == "auto":
+        return model
+    from hermes_cli.models import get_default_model_for_provider
+    return (get_default_model_for_provider(provider) if provider else None) or last_good or model
+
+
 def resolve_runtime_with_fallback(config: Optional[Dict[str, Any]], *, requested: Optional[str] = None,
                                   target_model: Optional[str] = None, explicit_base_url: Optional[str] = None,
-                                  explicit_api_key: Optional[str] = None,
+                                  explicit_api_key: Optional[str] = None, last_good_model=None,
+                                  require_policy_match=False,
                                   ) -> tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
     """``resolve_runtime_provider`` plus resolution-time fallback: ``(runtime, fallback_entry_or_None)``.
 
@@ -1130,6 +1139,12 @@ def resolve_runtime_with_fallback(config: Optional[Dict[str, Any]], *, requested
         primary_provider = resolve_requested_provider(requested)
         if primary_provider == "auto":
             primary_provider = getattr(primary_exc, "provider", None) or primary_provider
+        if (config or {}).get("fallback_routes"):
+            target_model = recover_primary_model(target_model, primary_provider, last_good_model)
+        if require_policy_match:
+            from hermes_cli.fallback_config import matching_fallback_route
+            if not matching_fallback_route(config, primary_provider, target_model):
+                raise
         for entry in select_fallback_chain(config, primary_provider, target_model):
             provider = (entry.get("provider") or "").strip().lower()
             model = (entry.get("model") or "").strip()

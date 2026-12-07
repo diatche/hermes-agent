@@ -2309,22 +2309,29 @@ _CONVERSATION_SCOPED_STATE: tuple = (
     "_pending_turn_sidecar_notes")
 
 
-def _resolve_runtime_agent_kwargs() -> dict:
+def _resolve_runtime_agent_kwargs(config=None, *, last_good_model=None) -> dict:
     """Resolve provider credentials for gateway-created AIAgent instances.
     ``resolve_runtime_provider()`` may fall back to env vars; behavioral config is config.yaml only.
     An ``AuthError`` from the primary walks the configured fallback chain through the shared
     ``resolve_runtime_with_fallback`` (the gateway keeps no resolver loop of its own)."""
     from hermes_cli.runtime_provider import (
-        resolve_runtime_with_fallback, format_runtime_provider_error, _get_model_config)
+        resolve_runtime_with_fallback, format_runtime_provider_error, _get_model_config,
+        resolve_requested_provider, recover_primary_model)
 
     # Capture primary provider/model from config before the try block so we
     # can include it in the fallback notice if the primary fails (#74349).
-    _model_cfg = _get_model_config()
-    _primary_model = (_model_cfg.get("default") or "").strip()
+    config = _load_gateway_config() if config is None else config
+    _model_cfg = config.get("model") if isinstance(config.get("model"), dict) else _get_model_config()
+    _primary_model = _resolve_gateway_model(config) if config.get("fallback_routes") else (_model_cfg.get("default") or "").strip()
     _primary_provider = (_model_cfg.get("provider") or "").strip()
 
     try:
-        runtime, fallback_entry = resolve_runtime_with_fallback(_load_gateway_config())
+        options = {}
+        if config.get("fallback_routes"):
+            _primary_provider = resolve_requested_provider(_primary_provider)
+            _primary_model = recover_primary_model(_primary_model, _primary_provider, last_good_model)
+            options.update(requested=_primary_provider, target_model=_primary_model, last_good_model=last_good_model)
+        runtime, fallback_entry = resolve_runtime_with_fallback(config, **options)
     except Exception as exc:
         raise RuntimeError(format_runtime_provider_error(exc)) from exc
 
@@ -2332,24 +2339,25 @@ def _resolve_runtime_agent_kwargs() -> dict:
         # The entry's model is the one this agent must send (#112600). Carry the fallback notice so the
         # gateway can surface a user-visible provider switch (#74349); the caller must pop
         # ``_fallback_notice`` before forwarding kwargs to AIAgent.
-        return {**_runtime_agent_kwargs(runtime), "model": fallback_entry["model"],
+        kwargs = _runtime_agent_kwargs(runtime)
+        if primary_route := runtime.get("_fallback_primary_route"):
+            kwargs["_fallback_primary_route"] = primary_route
+            _primary_provider, _primary_model = primary_route
+        return {**kwargs, "model": fallback_entry["model"],
                 "_fallback_notice": pre_agent_fallback_notice(
                     _primary_provider, _primary_model,
                     runtime.get("provider") or fallback_entry.get("provider") or "unknown",
                     fallback_entry.get("model") or "default")}
 
-    capabilities = runtime.get("capabilities")
-    capabilities = (
-        {k: v for k, v in capabilities.items() if isinstance(k, str) and isinstance(v, bool)}
-        if isinstance(capabilities, dict) else {})
-
-    return {**_runtime_agent_kwargs(runtime), "capabilities": capabilities}
+    return _runtime_agent_kwargs(runtime)
 
 
 def _runtime_agent_kwargs(runtime: dict) -> dict:
     """AIAgent constructor kwargs shared by every runtime-provider resolution.
     ``request_overrides`` passes through as resolved so the provider's request body reaches each turn."""
+    from hermes_cli.runtime_provider_custom import _filter_capabilities
     return {
+        "capabilities": _filter_capabilities(runtime.get("capabilities")),
         "api_key": runtime.get("api_key"),
         "base_url": runtime.get("base_url"),
         "provider": runtime.get("provider"),
