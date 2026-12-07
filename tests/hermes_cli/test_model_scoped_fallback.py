@@ -166,6 +166,24 @@ def test_startup_and_cached_turns_use_same_policy(tmp_path, monkeypatch, chain):
         _sync_agent_fallback_with_config("policy", {"agent": built})
         assert built._fallback_chain == chain
 
+    # API-backed gateway turns select by the effective request route, not the saved default.
+    from gateway.platforms.api_server import APIServerAdapter
+    from gateway.config import PlatformConfig
+    api_kwargs = {}
+
+    def api_agent(**kwargs):
+        api_kwargs.update(kwargs)
+        return SimpleNamespace()
+
+    adapter = APIServerAdapter(PlatformConfig(enabled=True))
+    with patch("gateway.run._resolve_runtime_agent_kwargs", return_value={"provider": "local", "api_key": "fixture"}), \
+         patch("gateway.run._resolve_gateway_model", return_value="private"), \
+         patch("gateway.run._load_gateway_config", return_value=cfg), \
+         patch.object(adapter, "_ensure_session_db", return_value=None), \
+         patch("run_agent.AIAgent", side_effect=api_agent):
+        adapter._create_agent(session_id="policy-api")
+    assert (api_kwargs["fallback_model"] or []) == []
+
     # Gateway session overrides must fail in place when their matching policy is empty,
     # rather than leaking a private request to the configured global primary.
     from gateway.run_turn import GatewayTurnMixin
