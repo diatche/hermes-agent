@@ -141,12 +141,12 @@ def select_fallback_chain(
     if isinstance(primary, dict):
         provider = provider or primary.get("provider")
         model = model or primary.get("default") or primary.get("model")
-    identity = _primary_identity(provider, model)
+    identity = primary_identity(provider, model, config)
     for route in routes:
         if not isinstance(route, dict) or not isinstance(route.get("when"), dict):
             continue
         when = route["when"]
-        if not all(identity) or identity != _primary_identity(when.get("provider"), when.get("model")):
+        if not all(identity) or identity != primary_identity(when.get("provider"), when.get("model"), config):
             continue
         declared = route.get("fallback_providers")
         if not isinstance(declared, list):
@@ -157,14 +157,42 @@ def select_fallback_chain(
     return get_fallback_chain(config)
 
 
-def _primary_identity(provider: Any, model: Any) -> tuple[str, str]:
+def primary_identity(provider: Any, model: Any, config: dict | None = None) -> tuple[str, str]:
     # Same normalization on both sides, including provider-specific wire model spelling.
     from hermes_cli.models import normalize_provider
     from hermes_cli.model_normalize import normalize_model_for_provider
     provider = provider.strip().lower() if isinstance(provider, str) else ""
-    provider = normalize_provider(provider) if provider else ""
+    # Resolve aliases against the SAME profile snapshot used for policy selection. Canonical
+    # built-ins win over bare custom names, exactly as in runtime provider resolution.
+    from hermes_cli.runtime_provider_custom import (
+        _shadowed_by_builtin, _match_new_style_provider, _match_legacy_custom_provider,
+    )
+    from hermes_cli.config_providers import get_compatible_custom_providers
+    from hermes_cli.providers import custom_provider_slug
+    cfg = config or {}
+    entry = None
+    if provider and not _shadowed_by_builtin(provider):
+        providers = cfg.get("providers")
+        if isinstance(providers, dict):
+            entry = _match_new_style_provider(provider, providers)
+        if not entry:
+            entry = _match_legacy_custom_provider(provider, get_compatible_custom_providers(cfg))
+    provider = (custom_provider_slug(entry["name"], entry.get("provider_key", "")) if entry
+                else normalize_provider(provider) if provider else "")
     model = model.strip().lower() if isinstance(model, str) else ""
     return provider, normalize_model_for_provider(model, provider) if model and provider else model
+
+
+def matching_fallback_route(config: dict, provider: Any, model: Any) -> bool:
+    """Distinguish an explicit (possibly empty) policy from the legacy no-match path."""
+    identity = primary_identity(provider, model, config)
+    routes = config.get("fallback_routes")
+    if not isinstance(routes, list):
+        return False
+    return bool(all(identity) and any(
+        isinstance(route, dict) and isinstance(route.get("when"), dict)
+        and primary_identity(route["when"].get("provider"), route["when"].get("model"), config) == identity
+        for route in routes))
 
 
 def agent_primary_route(agent: Any) -> tuple[str | None, str | None]:

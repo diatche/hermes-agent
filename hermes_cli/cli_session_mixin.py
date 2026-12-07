@@ -92,6 +92,7 @@ def _reset_model_to_config_default(cli, silent: bool) -> None:
                 base_url=r.base_url, api_mode=r.api_mode,
                 capabilities=getattr(r, "runtime_capabilities", None))
         cli.model = r.new_model
+        cli._fallback_primary_route = None
         cli.provider = r.target_provider
         cli.requested_provider = r.target_provider
         cli._explicit_api_key = r.api_key

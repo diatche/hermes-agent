@@ -183,6 +183,8 @@ class GatewayTurnMixin:
         if user_config is None:
             from gateway.run import _load_gateway_config
             user_config = _load_gateway_config()
+        from gateway.run_config_loaders import fallback_admission_config
+        user_config = fallback_admission_config(self, user_config)
         skey = self._resolve_session_key_or_none(source, session_key)
         # Every exit path starts clean: the /model-override fast path returns before the pop below,
         # and hygiene/inbound callers resolve without a turn runner consuming the stash — a stale
@@ -228,6 +230,7 @@ class GatewayTurnMixin:
                 ][:5] or "[]",
             )
 
+        matched_policy = False
         if user_config and user_config.get("fallback_routes"):
             # Resolve the effective route BEFORE credentials: a private session/channel primary
             # must not escape to the global primary merely because its login is unavailable.
@@ -248,10 +251,28 @@ class GatewayTurnMixin:
             if override:
                 scoped_model = override.get("model") or scoped_model
                 provider = effective_runtime_provider(override, override) or provider
+            # The policy must see the model healthy startup would use, even if auth fails.
+            if not scoped_model and provider:
+                with suppress(Exception):
+                    from hermes_cli.models import get_default_model_for_provider
+                    scoped_model = get_default_model_for_provider(provider)
+            if not scoped_model:
+                prior = self._peek_session_state(skey) if skey else None
+                star = self._peek_session_state("*")
+                scoped_model = ((prior.conversation.last_resolved_model if prior else "")
+                                or (star.conversation.last_resolved_model if star else ""))
+            from hermes_cli.fallback_config import matching_fallback_route
+            matched_policy = matching_fallback_route(user_config, provider, scoped_model)
+
+        if matched_policy:
             fallback_primary = (provider, scoped_model)
-            runtime, entry = resolve_runtime_with_fallback(
-                user_config, requested=provider, target_model=scoped_model,
-                explicit_base_url=override.get("base_url") if override else None)
+            try:
+                runtime, entry = resolve_runtime_with_fallback(
+                    user_config, requested=provider, target_model=scoped_model,
+                    explicit_base_url=override.get("base_url") if override else None)
+            except Exception as exc:
+                from hermes_cli.runtime_provider import format_runtime_provider_error
+                raise RuntimeError(format_runtime_provider_error(exc)) from exc
             if entry is not None:
                 self._pre_agent_fallback_notice = pre_agent_fallback_notice(
                     provider, scoped_model, runtime.get("provider"), entry["model"])
@@ -259,6 +280,9 @@ class GatewayTurnMixin:
             kwargs = {**_runtime_agent_kwargs(runtime), "capabilities": dict(runtime.get("capabilities") or {})}
             if entry is not None:
                 kwargs["_fallback_primary_route"] = runtime.pop("_fallback_primary_route", None) or fallback_primary
+            elif override and skey:
+                # Refresh credentials, but retain the session's transport and request settings.
+                scoped_model, kwargs = self._apply_session_model_override(skey, scoped_model, kwargs)
             model, runtime_kwargs = scoped_model, kwargs
 
         else:

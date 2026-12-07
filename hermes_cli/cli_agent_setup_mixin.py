@@ -371,8 +371,9 @@ class CLIAgentSetupMixin:
         from hermes_cli.fallback_config import select_fallback_chain
         primary_provider = (getattr(primary_exc, "provider", None)
                             if self.requested_provider == "auto" else self.requested_provider)
+        fallback_primary = getattr(self, "_fallback_primary_route", None) or (primary_provider, self.model)
         _fb_chain = select_fallback_chain(
-            load_user_config_effective(), primary_provider, self.model,
+            load_user_config_effective(), *fallback_primary,
             default_chain=self._fallback_model if isinstance(self._fallback_model, list) else [])
         for _fb in _fb_chain:
             _fb_provider = (_fb.get("provider") or "").strip().lower()
@@ -398,7 +399,7 @@ class CLIAgentSetupMixin:
                 render_notification(
                     lambda: _cprint(f"⚠️  {_why} — switching to fallback: {_fb_provider} / {_fb_model}"),
                     platform="cli")
-                self._fallback_primary_route = (primary_provider, self.model)
+                self._fallback_primary_route = fallback_primary
                 self.requested_provider = _fb_provider
                 self.model = _fb_model
                 # reasoning_config follows the swap in _ensure_runtime_credentials (the only caller).
@@ -515,6 +516,8 @@ class CLIAgentSetupMixin:
                     _resolve_cli_reasoning(self)
         except Exception as exc:
             logger.debug("first-run config re-sync failed: %s", exc)
+        # The attended picker intentionally replaced the route and its policy.
+        self._fallback_primary_route = None
         # Force credential re-resolution + agent rebuild on next use.
         _retire_agent(self)
         self._active_agent_route_signature = None
@@ -710,7 +713,6 @@ class CLIAgentSetupMixin:
                 notice_callback=self._on_notice, notice_clear_callback=self._on_notice_clear,
                 reaction_callback=self._on_reaction)
             bind_fallback_primary_route(self.agent, fallback_primary)
-            self._fallback_primary_route = None
             # Reference for atexit memory-provider shutdown: ``_run_cleanup`` in cli.py
             # reads ``cli._active_agent_ref``, so this MUST write the ``cli`` module's
             # global — a ``global`` statement here would bind this module's namespace.

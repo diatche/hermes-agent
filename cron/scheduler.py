@@ -1751,7 +1751,8 @@ def _resolve_job_runtime(job: dict, job_id: str, jc: _CronJobConfig) -> tuple[di
         if not (is_auth or is_transient_net):
             raise RuntimeError(format_runtime_provider_error(resolve_exc)) from resolve_exc
 
-        primary_provider = requested or (jc.model_cfg.get("provider") if isinstance(jc.model_cfg, dict) else None)
+        from hermes_cli.runtime_provider import resolve_requested_provider
+        primary_provider = resolve_requested_provider(requested)
         if primary_provider == "auto":
             primary_provider = getattr(resolve_exc, "provider", None)
         chain = _job_fallback_chain(job, jc.cfg, provider=primary_provider, model=model) or []

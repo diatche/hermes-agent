@@ -24,7 +24,7 @@ from hermes_cli.cli_agent_setup_mixin import _retire_agent
 # new model's effort behind with the old route.
 _RUNTIME_FIELDS = (
     "model", "provider", "requested_provider", "_explicit_api_key", "_explicit_base_url",
-    "api_key", "base_url", "api_mode", "reasoning_config")
+    "api_key", "base_url", "api_mode", "reasoning_config", "_fallback_primary_route")
 
 
 def _runtime_fields(cli) -> dict:
@@ -442,6 +442,7 @@ class CLIModelSwitchMixin:
         from hermes_cli.local_runtime.endpoint import LLAMACPP_ALIASES
         managed = str(stored_provider or "").strip().lower() in LLAMACPP_ALIASES
         self.model = stored_model
+        self._fallback_primary_route = None
         if stored_provider:
             self.provider = stored_provider
             self.requested_provider = stored_provider
@@ -687,6 +688,7 @@ class CLIModelSwitchMixin:
                     f"  ⚠ Model switch to {result.new_model} failed ({exc}); "
                     f"staying on {old_model}.")
                 return False
+        self._fallback_primary_route = None
         return True
 
     def _apply_model_switch_result(
@@ -922,7 +924,8 @@ class CLIModelSwitchMixin:
         self._pending_moa_restore_model = {
             key: getattr(self, key, None)
             for key in (
-                "requested_provider", "provider", "model", "api_key", "base_url", "api_mode")}
+                "requested_provider", "provider", "model", "api_key", "base_url", "api_mode", "_fallback_primary_route")}
+        self._fallback_primary_route = None
         self.requested_provider = "moa"
         self.provider = "moa"
         self.model = preset

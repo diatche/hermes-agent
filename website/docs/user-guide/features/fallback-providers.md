@@ -69,7 +69,7 @@ fallback_routes:
       provider: openai-codex
       model: gpt-5.6-sol
     fallback_providers:
-      - provider: openai
+      - provider: openai-api
         model: gpt-5.6-sol
       - provider: gemini
         model: gemini-3.1-pro-preview

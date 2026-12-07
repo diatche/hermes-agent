@@ -176,12 +176,12 @@ def test_startup_and_cached_turns_use_same_policy(tmp_path, monkeypatch, chain):
         return SimpleNamespace()
 
     adapter = APIServerAdapter(PlatformConfig(enabled=True))
-    with patch("gateway.run._resolve_runtime_agent_kwargs", return_value={"provider": "local", "api_key": "fixture"}), \
+    with patch("hermes_cli.runtime_provider.resolve_runtime_provider", return_value={"provider": "local", "api_key": "fixture"}), \
          patch("gateway.run._resolve_gateway_model", return_value="private"), \
          patch("gateway.run._load_gateway_config", return_value=cfg), \
          patch.object(adapter, "_ensure_session_db", return_value=None), \
          patch("run_agent.AIAgent", side_effect=api_agent):
-        adapter._create_agent(session_id="policy-api")
+        adapter._create_agent(session_id="policy-api", requested_provider="local")
     assert (api_kwargs["fallback_model"] or []) == []
 
     # Gateway session overrides must fail in place when their matching policy is empty,
@@ -203,5 +203,6 @@ def test_startup_and_cached_turns_use_same_policy(tmp_path, monkeypatch, chain):
                 SimpleNamespace(_fast_mode=False), "hello", model, runtime)
             assert turn_route["fallback_primary"] == ("openai-codex", "primary")
         else:
-            with pytest.raises(AuthError):
+            with pytest.raises(RuntimeError) as exc:
                 GatewayTurnMixin._resolve_session_agent_runtime(runner, user_config=cfg)
+            assert isinstance(exc.value.__cause__, AuthError)

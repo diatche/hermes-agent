@@ -340,6 +340,7 @@ def test_fallback_runtime_resolves_the_fallback_entry_model(monkeypatch, tmp_pat
 
     shell = CLIAgentSetupMixin.__new__(CLIAgentSetupMixin)
     shell._fallback_model = [{"provider": "opencode-go", "model": "mimo-v2.5"}]
+    shell.requested_provider, shell.model = "opencode-zen", "mimo-v2.5-free"
     runtime = shell._resolve_fallback_runtime(AuthError("no key", provider="opencode-zen", code="missing_api_key"))
 
     assert runtime is not None
@@ -380,6 +381,7 @@ def test_fallback_runtime_labels_quota_outage_and_bad_credentials_distinctly(mon
 
     shell = CLIAgentSetupMixin.__new__(CLIAgentSetupMixin)
     shell._fallback_model = [{"provider": "custom", "model": "local-model"}]
+    shell.requested_provider, shell.model = "openai-codex", "primary"
     runtime = shell._resolve_fallback_runtime(exc_factory())
 
     assert runtime is not None

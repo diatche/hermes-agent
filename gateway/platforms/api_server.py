@@ -272,7 +272,7 @@ _REQUEST_OPTION_MISSING = object()
 # vocabulary clamping happens downstream in agent.reasoning_effort.
 _REASONING_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"})
 _RUNTIME_AGENT_OVERRIDE_KEYS = (
-    "api_key", "base_url", "provider", "api_mode", "command", "args", "credential_pool")
+    "api_key", "base_url", "provider", "requested_provider", "api_mode", "command", "args", "credential_pool")
 
 
 def _clean_request_string(value: Any) -> Optional[str]:
@@ -337,6 +337,7 @@ def _resolve_request_runtime_agent_kwargs(provider: str, target_model: Optional[
 
     return {
         **{k: runtime.get(k) for k in ("api_key", "base_url", "provider", "api_mode", "command")},
+        "requested_provider": runtime.get("requested_provider") or provider,
         "args": list(runtime.get("args") or []),
         "credential_pool": runtime.get("credential_pool")}
 
@@ -2126,12 +2127,20 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
     def _select_agent_runtime(
         self, runtime_kwargs: Dict[str, Any], model: str, *, requested_model: Optional[str],
         requested_provider: Optional[str], route: Optional[Dict[str, Any]], session_model: Optional[str],
-        confirmed_runtime_lock: bool, gateway_session_key: Optional[str], session_id: Optional[str]) -> tuple:
+        confirmed_runtime_lock: bool, gateway_session_key: Optional[str], session_id: Optional[str],
+        resolve_credentials: bool = True) -> tuple:
         """Apply the model/provider precedence chain for one agent (mutates ``runtime_kwargs``):
         confirmed Browser lock > session ``/model`` override > session-persisted model >
         model_routes alias > per-request provider/model > global defaults. A confirmed lock
         bypasses the override and fails closed if its provider cannot be resolved.
         Returns ``(model, session_override, request_model, request_provider)``."""
+        def apply_provider(runtime, provider, **kwargs):
+            if resolve_credentials:
+                return self._apply_provider_runtime(runtime, provider, **kwargs)
+            if provider:
+                runtime.update(provider=provider, requested_provider=provider)
+            return bool(provider)
+
         request_model = _clean_request_string(requested_model)
         request_provider = _clean_request_string(requested_provider)
         route_cfg = route if isinstance(route, dict) else {}
@@ -2146,7 +2155,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         from hermes_cli.model_switch import resolve_effective_model
         if session_override:
             model = resolve_effective_model(session_override, None, model)
-            self._apply_provider_runtime(
+            apply_provider(
                 runtime_kwargs,
                 _clean_request_string(session_override.get("provider")) or current_provider,
                 target_model=model)
@@ -2158,7 +2167,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         elif session_row_model and not confirmed_runtime_lock:
             # A session-persisted raw model (no route alias) is a standing selection that pins
             # this session's turns ahead of per-request body values.
-            self._apply_provider_runtime(
+            apply_provider(
                 runtime_kwargs, current_provider, target_model=session_row_model)
             model = resolve_effective_model(None, session_row_model, model)
             if request_model or request_provider:
@@ -2174,7 +2183,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             if effective_provider and (bool(request_provider or route_provider) or effective_model != model):
                 # A confirmed Browser lock fails closed: never fall through to the previous
                 # global provider's credentials.
-                applied = self._apply_provider_runtime(
+                applied = apply_provider(
                     runtime_kwargs, effective_provider, target_model=effective_model,
                     required=bool(request_provider) or confirmed_runtime_lock)
             if not applied and effective_provider and effective_provider != current_provider:
@@ -2213,22 +2222,57 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         from hermes_cli.tools_config import _get_platform_tools
         # RuntimeError is caught ONLY here (sole provider-auth raiser); the typed subclass keeps
         # run_conversation() errors distinct.
-        try:
-            runtime_kwargs = _resolve_runtime_agent_kwargs()
-        except RuntimeError as exc:
-            raise _ProviderAuthResolutionError(str(exc)) from exc
-        # A fallback-provider runtime carries its own ``model``: pop it (overrides config, and
-        # must not collide with the ``**runtime_kwargs`` spread).
-        model = runtime_kwargs.pop("model", None) or _resolve_gateway_model()
-        runtime_kwargs.pop("_fallback_notice", None)  # raw API surface: the switch is already logged
+        user_config = _load_gateway_config()
+        scoped = bool(user_config.get("fallback_routes"))
+        fallback_primary = None
+        if scoped or confirmed_runtime_lock:
+            # Settle standing session/request precedence without touching saved credentials first.
+            from hermes_cli.runtime_provider import resolve_requested_provider
+            primary_cfg = user_config.get("model") or {}
+            provider = resolve_requested_provider(primary_cfg.get("provider") if isinstance(primary_cfg, dict) else None)
+            runtime_kwargs = {"provider": provider, "requested_provider": provider}
+            model = _resolve_gateway_model()
+        else:
+            try:
+                runtime_kwargs = _resolve_runtime_agent_kwargs()
+            except RuntimeError as exc:
+                raise _ProviderAuthResolutionError(str(exc)) from exc
+            fallback_primary = runtime_kwargs.pop("_fallback_primary_route", None)
+            model = runtime_kwargs.pop("model", None) or _resolve_gateway_model()
+            runtime_kwargs.pop("_fallback_notice", None)
         request_reasoning_config = _request_reasoning_config(model_options)
         request_service_tier = _request_service_tier(model_options)
         model, session_override, request_model, request_provider = self._select_agent_runtime(
             runtime_kwargs, model,
             requested_model=requested_model, requested_provider=requested_provider, route=route,
             session_model=session_model, confirmed_runtime_lock=confirmed_runtime_lock,
-            gateway_session_key=gateway_session_key, session_id=session_id)
-        user_config = _load_gateway_config()
+            gateway_session_key=gateway_session_key, session_id=session_id,
+            resolve_credentials=not (scoped or confirmed_runtime_lock))
+        if scoped or confirmed_runtime_lock:
+            from hermes_cli.runtime_provider import resolve_runtime_with_fallback
+            from hermes_cli.fallback_config import effective_runtime_provider
+            from gateway.run import _runtime_agent_kwargs
+            fallback_primary = (effective_runtime_provider(runtime_kwargs, runtime_kwargs), model)
+            try:
+                runtime, entry = resolve_runtime_with_fallback(
+                    {} if confirmed_runtime_lock else user_config,
+                    requested=fallback_primary[0], target_model=model,
+                    explicit_base_url=runtime_kwargs.get("base_url"),
+                    explicit_api_key=runtime_kwargs.get("api_key"))
+            except RuntimeError as exc:
+                raise _ProviderAuthResolutionError(str(exc)) from exc
+            primary_fields = runtime_kwargs
+            runtime_kwargs = _runtime_agent_kwargs(runtime)
+            runtime_kwargs["requested_provider"] = runtime.get("requested_provider") or (entry["provider"] if entry else fallback_primary[0])
+            if entry is not None:
+                model = entry["model"]
+                fallback_primary = runtime.pop("_fallback_primary_route", None) or fallback_primary
+            else:
+                _apply_runtime_agent_overrides(runtime_kwargs, primary_fields)
+                # Billing class comes from resolution; requested identity comes from selection.
+                runtime_kwargs["provider"] = runtime.get("provider")
+                if fallback_primary[0] == "auto":
+                    fallback_primary = (effective_runtime_provider(runtime, runtime), model)
         enabled_toolsets = sorted(_get_platform_tools(user_config, "api_server"))
         # Same gate the messaging gateway and TUI apply: ``display.interim_assistant_messages``
         # off means no callback is installed, so mid-turn commentary never leaves the agent.
@@ -2246,7 +2290,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             request_reasoning_config = GatewayRunner._load_reasoning_config(model)
         from hermes_cli.fallback_config import effective_runtime_provider, select_fallback_chain
         fallback_chain = None if confirmed_runtime_lock else select_fallback_chain(
-            user_config, effective_runtime_provider(runtime_kwargs, runtime_kwargs), model,
+            user_config, *(fallback_primary or (effective_runtime_provider(runtime_kwargs, runtime_kwargs), model)),
             default_chain=GatewayRunner._load_fallback_model() or [])
         agent_kwargs = {
             "model": model, **runtime_kwargs, **_checkpoint_agent_kwargs(user_config),
@@ -2272,6 +2316,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         if request_service_tier is not _REQUEST_OPTION_MISSING:
             agent_kwargs["service_tier"] = request_service_tier
         agent = AIAgent(**agent_kwargs)
+        from hermes_cli.fallback_config import bind_fallback_primary_route
+        bind_fallback_primary_route(agent, fallback_primary if not confirmed_runtime_lock else None)
         route_source = (
             "session_model_lock" if confirmed_runtime_lock
             else "session_model_override" if session_override
