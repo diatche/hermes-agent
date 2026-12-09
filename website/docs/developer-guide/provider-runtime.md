@@ -213,7 +213,7 @@ Hermes supports a configured fallback provider chain — a list of `(provider, m
 - **Subagent delegation** (`tools/delegate_tool.py`): subagents inherit the parent's provider but not the fallback config
 - **Auxiliary tasks**: use their own independent provider auto-detection chain (see Auxiliary model routing above)
 
-Unpinned cron jobs **do** support fallback: `run_job()` reads `fallback_providers` (or legacy `fallback_model`) from `config.yaml` and passes it to `AIAgent(fallback_model=...)`, matching the gateway's `_load_fallback_model()` pattern. A job with its own `provider` / `model` / `base_url` gets no chain, the same rule as a pinned delegation child. See [Cron Internals](./cron-internals.md).
+Cron jobs support the selected fallback policy at credential resolution and mid-run. Unpinned jobs inherit a matching `fallback_routes` policy or the global `fallback_providers` / legacy `fallback_model` chain. A provider/model-pinned job may use only an explicitly matching scoped route; it never borrows the unrelated global chain. A `base_url`-pinned job gets no chain because scoped routes do not identify endpoints. See [Cron Internals](./cron-internals.md).
 
 ### Test coverage
 

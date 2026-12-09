@@ -95,7 +95,7 @@ def test_startup_and_cached_turns_use_same_policy(tmp_path, monkeypatch, chain):
                 _resolve_job_runtime({}, "scoped-job", jc)
             assert calls == [("openai-codex", "primary")]
     assert (_job_fallback_chain({}, cfg) or []) == chain
-    assert _job_fallback_chain({"model": "primary"}, cfg) is None
+    assert (_job_fallback_chain({"model": "primary"}, cfg) or []) == chain
 
     # A cooled-down agent's current destination must NOT select its own (global) policy.
     agent = SimpleNamespace(provider="gemini", requested_provider="gemini", model="gemini-backup",

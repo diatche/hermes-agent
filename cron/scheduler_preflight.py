@@ -14,8 +14,6 @@ import logging
 import os
 from typing import Optional
 
-from cron.env_settings import cron_env_setting
-
 # Log-record parity with the origin module.
 logger = logging.getLogger("cron.scheduler")
 
@@ -86,10 +84,12 @@ def _cron_preflight_enabled(cfg: dict) -> bool:
 def _preflight_check_provider_key(job: dict, cfg: dict) -> Optional[str]:
     """READ-ONLY probe: would provider resolution fail for lack of a key? Mirrors run_job's
     requested-provider computation. Skipped when the job has a fallback chain — auth-fallback may
-    legitimately rescue a missing primary key. A pinned job has none (``_job_fallback_chain``), so
-    its missing key blocks even when the global chain is configured."""
+    legitimately rescue a missing primary key. For auto detection, the probe's failure may be
+    the first evidence of which primary's scoped policy applies."""
     try:
-        if _sched._job_fallback_chain(job, cfg):
+        provider, model = _sched._job_primary_route(job, cfg)
+        needs_detection = provider == "auto" and cfg.get("fallback_routes")
+        if not needs_detection and _sched._job_fallback_chain(job, cfg, provider=provider, model=model):
             return None
     except Exception:
         return None  # fail-open: never block on a preflight-internal error
@@ -97,7 +97,6 @@ def _preflight_check_provider_key(job: dict, cfg: dict) -> Optional[str]:
     _cron_cfg = cfg.get("cron") if isinstance(cfg.get("cron"), dict) else {}
     requested = (
         job.get("provider") or str((_cron_cfg or {}).get("model_provider") or "").strip() or None)
-    model = job.get("model") or cron_env_setting("HERMES_MODEL") or ""
 
     from hermes_cli.auth import AuthError, is_rate_limited_auth_error
     try:
@@ -107,6 +106,9 @@ def _preflight_check_provider_key(job: dict, cfg: dict) -> Optional[str]:
             kwargs["explicit_base_url"] = job.get("base_url")
         resolve_runtime_provider(**kwargs)
     except AuthError as exc:
+        if needs_detection and _sched._job_fallback_chain(
+                job, cfg, provider=provider, model=model, detected_provider=exc.provider):
+            return None
         if is_rate_limited_auth_error(exc):
             # Quota/rate-limit is not a missing credential: let the real path report it and hold
             # the job through the provider's window (cron/quota_hold.py, #89376).

@@ -95,10 +95,11 @@ wildcard. Use a named custom provider's configured identity, not the generic `cu
   disables fallback with a warning rather than unexpectedly enabling the global chain.
 - Destination policies are not followed recursively. Existing backend-skip rules, cooldowns,
   retries and next-turn primary restoration are unchanged.
-- Routes apply to CLI, messaging, Desktop/TUI and unpinned cron jobs. Cron-wide model/provider
-  defaults select their own route. Unpinned delegated children inherit the parent's selected
-  chain unless `delegation.fallback_providers` overrides it. Explicit job/child pins keep the
-  existing no-inherited-fallback behavior. Auxiliary-task fallback settings remain independent.
+- Routes apply to CLI, messaging, Desktop/TUI and cron. Unpinned jobs use the policy for their
+  effective primary (including cron-wide defaults), or the global chain if no route matches.
+  Provider/model-pinned jobs use only an exact match and skip `auto` destinations; a pinned
+  `base_url` never falls back. Delegated children use `delegation.fallback_providers` when set;
+  otherwise only unpinned children inherit the parent's chain. Auxiliary-task settings remain independent.
 
 Set the routes without hand-editing YAML (the command replaces the whole route list):
 
@@ -254,7 +255,7 @@ fallback_providers:
 | Messaging gateway (Telegram, Discord, etc.) | ✔ |
 | Desktop app / TUI chats | ✔ (a chain added or edited while a chat is open applies from its next turn) |
 | Subagent delegation | ✔ (`delegation.fallback_providers` when set; otherwise only unpinned children inherit the parent chain; `[]` disables) |
-| Cron jobs | ✔ (unpinned jobs inherit the configured chain; a job with its own provider/model/base_url never falls back to it) |
+| Cron jobs | ✔ (unpinned jobs use the selected scoped or global chain; provider/model pins require an exact scoped match; endpoint pins never switch) |
 | Auxiliary tasks on `provider: auto` | ✔ (try per-task fallback, then the main fallback chain before built-in aux discovery) |
 
 :::tip
@@ -480,7 +481,7 @@ See [Subagent Delegation](./delegation.md) for full configuration details.
 
 ## Cron Job Providers
 
-Unpinned cron jobs inherit your configured `fallback_providers` chain (or legacy `fallback_model`), both when the primary's credentials fail to resolve before the run and when the provider errors mid-run. A job pinned to its own provider, model or endpoint does **not**: if that route fails, the run fails (same-provider [credential pool](../configuration.md#credential-pool-strategies) rotation still applies). This matches how a pinned [delegation](./delegation.md) child behaves. Pin a cron job with `provider` and `model` overrides on the job itself:
+Provider/model-pinned cron jobs never borrow the unrelated global chain. They may use an explicitly matching `fallback_routes` policy for their exact effective provider/model identity, both when credentials fail before the run and when the provider errors mid-run. A pinned `base_url` remains exact because scoped routes do not identify endpoints. Pin a cron job with `provider` and `model` overrides on the job itself:
 
 ```python
 cronjob(
@@ -492,7 +493,7 @@ cronjob(
 )
 ```
 
-To keep fallback for a job, leave it unpinned and choose its model with `cron.model` / `cron.model_provider` instead. See [Scheduled Tasks (Cron)](./cron.md#provider-recovery) for details.
+To use the ordinary global chain, leave the job unpinned and choose its model with `cron.model` / `cron.model_provider`. To keep a deliberate pin and permit only its named backup, configure an exact `fallback_routes` entry. See [Scheduled Tasks (Cron)](./cron.md#provider-recovery) for details.
 
 ---
 
@@ -511,4 +512,4 @@ To keep fallback for a job, leave it unpinned and choose its model with `cron.mo
 | Title generation | Layered (see above) | `auxiliary.title_generation` |
 | Triage specifier | Layered (see above) | `auxiliary.triage_specifier` |
 | Delegation | Uses `delegation.fallback_providers` when declared; otherwise only unpinned children inherit the parent chain | `delegation.provider` / `delegation.model` / `delegation.fallback_providers` |
-| Cron jobs | Unpinned jobs inherit the configured `fallback_providers` chain; a job with its own `provider` / `model` / `base_url` never falls back to it | Per-job `provider` / `model`, or `cron.model` / `cron.model_provider` |
+| Cron jobs | Unpinned jobs inherit the selected scoped/global policy; provider/model-pinned jobs use only an exact `fallback_routes` match; endpoint pins do not fall back | Per-job `provider` / `model`, `fallback_routes`, or `cron.model` / `cron.model_provider` |
