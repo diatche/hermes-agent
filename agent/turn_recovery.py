@@ -404,7 +404,14 @@ def _refresh_credentials_after_401(
         and not _retry.codex_auth_retry_attempted
     ):
         _retry.codex_auth_retry_attempted = True
-        if agent._try_refresh_codex_client_credentials(force=True):
+        try:
+            refreshed = agent._try_refresh_codex_client_credentials(force=True)
+        except Exception as refresh_error:
+            from hermes_cli.fallback_config import runtime_failure_reason
+
+            _retry.refresh_failure_reason = runtime_failure_reason(refresh_error) or FailoverReason.unknown
+            refreshed = False
+        if refreshed:
             _label = "xAI OAuth" if agent.provider == "xai-oauth" else "Codex"
             agent._buffer_vprint(f"🔐 {_label} auth refreshed after 401. Retrying request...")
             return True
@@ -627,6 +634,7 @@ def recover_after_classification(
     Returns ``(retry_now, recovered_with_pool)``; the latter feeds the Nous rate-limit guard."""
     from agent.conversation_loop import _is_nous_inference_route
 
+    _retry.refresh_failure_reason = None
     if _recover_welcome_tier(agent, classified, _retry):
         return True, False
 
@@ -1625,25 +1633,6 @@ def _cap_long_context_tier(agent: Any) -> int:
     return old_ctx
 
 
-def _eager_fallback_status(classified: Any, is_upstream: bool, is_transport_failure: bool) -> str:
-    """Status line announcing an eager fallback switch."""
-    if is_upstream:
-        _upstream_name = (classified.error_context or {}).get("upstream_provider", "aggregator")
-        return f"⚠️ Upstream {_upstream_name} rate-limited — switching to fallback model..."
-    if classified.reason == FailoverReason.billing:
-        if classified.billing_unverified:
-            # Ambiguous body — don't assert billing.
-            return (
-                "⚠️ Provider reported usage/credit exhaustion "
-                "(unverified — may be a content-filter rejection) "
-                "— switching to fallback provider..."
-            )
-        return "⚠️ Billing or credits exhausted — switching to fallback provider..."
-    if is_transport_failure:
-        return "⚠️ Provider unreachable — switching to fallback provider..."
-    return "⚠️ Rate limited — switching to fallback provider..."
-
-
 def activate_codex_app_server_fallback(agent: Any, result: Dict[str, Any]) -> bool:
     """The codex app-server runtime reports a failed turn as ``result["error"]`` text instead of
     raising, so the generic classify -> ``fallback_providers`` chain never saw it (#71633).
@@ -1657,8 +1646,6 @@ def activate_codex_app_server_fallback(agent: Any, result: Dict[str, Any]) -> bo
     )
     if classified.reason not in _RATE_LIMIT_REASONS:
         return False
-    agent._buffer_diagnostic_status(
-        _eager_fallback_status(classified, classified.reason == FailoverReason.upstream_rate_limit, False))
     return bool(agent._try_activate_fallback(reason=classified.reason))
 
 
@@ -1836,7 +1823,6 @@ def route_classified_error(
             False if _is_upstream else _ra()._pool_may_recover_from_rate_limit(agent._credential_pool)
         )
         if not pool_may_recover:
-            agent._buffer_diagnostic_status(_eager_fallback_status(classified, _is_upstream, _is_transport_failure))
             reset_at = error_context.get("reset_at") if isinstance(error_context, dict) else None
             if agent._try_activate_fallback(reason=classified.reason, reset_at=reset_at):
                 return _fallback_break()
@@ -1849,11 +1835,9 @@ def route_classified_error(
         and agent._fallback_index < len(agent._fallback_chain)
     ):
         _retry.auth_failover_attempted = True
-        agent._buffer_diagnostic_status(
-            "🔐 Authentication failed and could not be refreshed — "
-            "switching to fallback provider..."
-        )
-        if agent._try_activate_fallback(reason=classified.reason):
+        refresh_policy = ({"policy_reason": _retry.refresh_failure_reason}
+                          if getattr(_retry, "refresh_failure_reason", None) is not None else {})
+        if agent._try_activate_fallback(reason=classified.reason, **refresh_policy):
             return _fallback_break()
 
     # Nous Portal: a genuine account-level 429 is recorded to a shared file so ALL

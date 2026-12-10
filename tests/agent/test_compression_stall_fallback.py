@@ -21,6 +21,9 @@ These tests pin the contract:
 from __future__ import annotations
 
 import threading
+
+import pytest
+import yaml
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -276,12 +279,12 @@ def test_same_turn_fallback_retry_is_not_gated_by_the_primary_stall_backoff(tmp_
     compressor.compress = fake_compress
     real_route = cc.resolve_compression_fallback_route
 
-    def route_after_primary_unwound():
+    def route_after_primary_unwound(current_agent):
         # Pin the race outcome from the report: the primary persisted its backoff before the retry ran.
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline and compressor._summary_failure_cooldown_until <= time.monotonic():
             time.sleep(0.001)
-        return real_route()
+        return real_route(current_agent)
 
     monkeypatch.setattr(cc, "resolve_context_compression_timeouts", lambda compression_cfg=None: (0.4, 4.0))
     monkeypatch.setattr(cc, "resolve_compression_fallback_route", route_after_primary_unwound)
@@ -422,3 +425,29 @@ def test_unpinned_summary_call_keeps_task_routing():
     assert summary
     assert calls and "provider" not in calls[0]
     assert calls[0]["model"] == "aux-summarizer"
+
+
+@pytest.mark.parametrize("reasons, allowed", [([], False), (["rate_limit"], False), (["timeout"], True)])
+def test_live_main_compression_stall_checks_policy_before_reading_key(tmp_path, monkeypatch, reasons, allowed):
+    from agent import auxiliary_client as aux
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump({
+        "model": {"provider": "nous", "default": "saved"},
+        "fallback_on": reasons,
+        "auxiliary": {"compression": {"fallback_chain": [CHAIN_ENTRY]}},
+    }))
+    agent = SimpleNamespace(_current_main_runtime=lambda: {"provider": "openai-codex", "model": "live"})
+    worker = _StalledSummaryWorker([{"role": "assistant", "content": "summary"}])
+    messages = [{"role": "user", "content": "meeting transcript"}]
+    try:
+        with patch.object(aux, "_fallback_entry_api_key", return_value="fixture") as key_lookup:
+            result, _ = run_compress_context_with_progress_timeout(
+                worker=worker, messages=messages, system_prompt_fallback="unchanged",
+                idle_timeout_seconds=0.05, total_ceiling_seconds=2, telemetry_agent=agent,
+            )
+        assert key_lookup.call_count == int(allowed)
+        assert worker.attempts == 1 + int(allowed)
+        assert result == (worker.compressed if allowed else messages)
+    finally:
+        worker.release.set()

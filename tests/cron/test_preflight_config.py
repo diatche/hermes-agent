@@ -21,6 +21,8 @@ import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
 import cron.jobs as cron_jobs
@@ -123,10 +125,17 @@ class TestMissingProviderKeyBlocks:
         assert "[blocked_config]" in error
         assert "blocked" in output.lower() or "BLOCKED" in output
 
-    def test_single_alert_across_two_ticks_and_blocked_status(self, tmp_path):
+    @pytest.mark.parametrize("selective", [False, True])
+    def test_single_alert_across_two_ticks_and_blocked_status(self, tmp_path, monkeypatch, selective):
         """Two ticks of a blocked job through run_one_job deliver exactly ONE
         alert and persist last_status='blocked_config'."""
         job = _job()
+        if selective:
+            monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+            (tmp_path / "config.yaml").write_text(
+                "fallback_on: [rate_limit]\nfallback_providers:\n"
+                "  - {provider: openrouter, model: backup}\n"
+            )
         deliveries = []
 
         def fake_deliver(job, content, adapters=None, loop=None, **kwargs):

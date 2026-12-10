@@ -865,7 +865,7 @@ def _record_stall_interrupted_backoff(
     return True
 
 
-def resolve_compression_fallback_route() -> Optional[dict]:
+def resolve_compression_fallback_route(agent: Any = None) -> Optional[dict]:
     """Return the first usable ``auxiliary.compression.fallback_chain`` entry.
     The aux client applies the chain only from its exception handler, so a silent stall never reaches it; this
     pins the route onto one bounded retry instead. Only the first complete entry: if it errors, the aux
@@ -878,6 +878,22 @@ def resolve_compression_fallback_route() -> Optional[dict]:
         return None
     if not isinstance(chain, list):
         return None
+    from agent.auxiliary_client import _main_route_target, _normalize_main_runtime, _resolve_task_provider_model
+    from agent.error_classifier import FailoverReason
+    from hermes_cli.config import load_config_readonly
+    from hermes_cli.fallback_config import auxiliary_fallback_candidates
+
+    current_runtime = getattr(agent, "_current_main_runtime", None)
+    runtime = _normalize_main_runtime(current_runtime() if callable(current_runtime) else None)
+    main_provider, main_model, *_ = _main_route_target(runtime, "compression")
+    summary_model = getattr(getattr(agent, "context_compressor", None), "summary_model", None)
+    provider, model, *_ = _resolve_task_provider_model("compression", model=summary_model)
+    is_auto = provider == "auto"
+    chain = auxiliary_fallback_candidates(
+        load_config_readonly(), main_provider if is_auto else provider,
+        model or (main_model if is_auto else None), FailoverReason.timeout, task_chain=chain,
+        main_route=(main_provider, main_model), follows_main=is_auto and not model,
+    )
     for index, entry in enumerate(chain):
         if not isinstance(entry, dict):
             continue
@@ -906,10 +922,11 @@ def resolve_compression_fallback_route() -> Optional[dict]:
     return None
 
 
-def _stall_retry_routes(escalate_deterministic: bool) -> list:
+def _stall_retry_routes(escalate_deterministic: bool, agent: Any) -> list:
     """Pinned routes for the stall retry, in order: the configured chain entry, then (only once a
     stall-class backoff has already burned a window in this session) the deterministic fallback summary."""
-    routes = [route for route in (resolve_compression_fallback_route(),) if route is not None]
+    candidate = resolve_compression_fallback_route(agent)
+    routes = [candidate] if candidate is not None else []
     if escalate_deterministic:
         from agent.context_compressor import DETERMINISTIC_SUMMARY_ROUTE
         routes.append(dict(DETERMINISTIC_SUMMARY_ROUTE))
@@ -962,7 +979,7 @@ def _retry_compression_on_fallback_chain(
     hard_cancel = getattr(telemetry_agent, "_hard_interrupt_requested", None)
     if callable(getattr(hard_cancel, "is_set", None)) and hard_cancel.is_set():
         return None
-    for route in _stall_retry_routes(escalate_deterministic):
+    for route in _stall_retry_routes(escalate_deterministic, telemetry_agent):
         recovered = _run_pinned_compression_retry(
             route, worker=worker, messages=messages, system_prompt_fallback=system_prompt_fallback,
             idle_timeout_seconds=idle_timeout_seconds, total_ceiling_seconds=total_ceiling_seconds,

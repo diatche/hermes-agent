@@ -589,7 +589,7 @@ class ClientLifecycleMixin:
             creds = resolve(force_refresh=force)
         except Exception as exc:
             logger.debug("%s credential refresh failed: %s", self.provider, exc)
-            return False
+            raise
         api_key, base_url = creds.get("api_key"), creds.get("base_url")
         if not _valid_credential_pair(api_key, base_url):
             return False

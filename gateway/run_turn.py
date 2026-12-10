@@ -231,7 +231,7 @@ class GatewayTurnMixin:
             )
 
         matched_policy = False
-        if user_config and user_config.get("fallback_routes"):
+        if "fallback_on" in user_config or user_config.get("fallback_routes"):
             # Resolve the effective route BEFORE credentials: a private session/channel primary
             # must not escape to the global primary merely because its login is unavailable.
             from hermes_cli.runtime_provider import recover_primary_model, resolve_requested_provider, resolve_runtime_with_fallback
@@ -260,7 +260,7 @@ class GatewayTurnMixin:
                              or (star.conversation.last_resolved_model if star else ""))
             scoped_model = recover_primary_model(scoped_model, provider, last_good)
             from hermes_cli.fallback_config import matching_fallback_route
-            matched_policy = matching_fallback_route(user_config, provider, scoped_model)
+            matched_policy = "fallback_on" in user_config or matching_fallback_route(user_config, provider, scoped_model)
 
         if matched_policy:
             fallback_primary = (provider, scoped_model)

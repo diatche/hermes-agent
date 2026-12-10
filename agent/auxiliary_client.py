@@ -4320,7 +4320,7 @@ def _context_too_small(
 def _try_configured_fallback_chain(
     task: str, failed_provider: str, reason: str = "error", failed_model: Optional[str] = None, *,
     failed_base_url: str = "", failure_scope: Any = None,
-    policy_provider=None, policy_model=None, failure_reason=None,
+    policy_provider=None, policy_model=None, failure_reason=None, main_route=None, follows_main=False,
 ) -> Tuple[Optional[Any], Optional[str], str]:
     """Try auxiliary.<task>.fallback_chain entries in order (each needs ``provider``; model/base_url/api_key optional).
     ``failed_model`` scoping per ``_failed_backend_skip`` (sibling models on the same provider still
@@ -4333,7 +4333,8 @@ def _try_configured_fallback_chain(
     from hermes_cli.config import load_config_readonly
     from hermes_cli.fallback_config import auxiliary_fallback_candidates
     chain = auxiliary_fallback_candidates(load_config_readonly(), policy_provider or failed_provider,
-                                          policy_model or failed_model, failure_reason, task_chain=chain)
+                                          policy_model or failed_model, failure_reason, task_chain=chain,
+                                          main_route=main_route, follows_main=follows_main)
     skip = _failed_backend_skip(
         failed_provider, failed_model, failed_base_url=failed_base_url, failure_scope=failure_scope)
     tried = []
@@ -4375,14 +4376,17 @@ def _try_configured_fallback_chain(
 
 
 def _try_configured_fallback_for_unavailable_client(
-    task: Optional[str], failed_provider: str, model: Optional[str] = None,
+    task: Optional[str], failed_provider: str, model: Optional[str] = None, *, main_runtime=None,
 ) -> Tuple[Optional[Any], Optional[str], str]:
     """Task fallback_chain when an explicit aux provider cannot build a client (no key/OAuth/pool creds);
     stops at the per-task chain — the main-agent model stays the runtime last resort."""
     explicit = (failed_provider or "").strip().lower()
     if not task or not explicit or explicit in {"auto"}:
         return None, None, ""
-    return _try_configured_fallback_chain(task, explicit, reason="provider unavailable", policy_model=model)
+    runtime = _normalize_main_runtime(main_runtime)
+    return _try_configured_fallback_chain(
+        task, explicit, reason="provider unavailable", policy_model=model,
+        main_route=(runtime.get("provider"), runtime.get("model")))
 
 
 def _fallback_entry_api_key(entry: Dict[str, Any]) -> Optional[str]:
@@ -4411,7 +4415,7 @@ def _resolve_fallback_entry(entry: Dict[str, Any]) -> Tuple[Optional[Any], Optio
 def _try_main_fallback_chain(
     task: Optional[str], failed_provider: str = "", reason: str = "error", *,
     failed_model: Optional[str] = None, failed_base_url: str = "", failure_scope: Any = None,
-    policy_provider=None, policy_model=None, failure_reason=None,
+    policy_provider=None, policy_model=None, failure_reason=None, main_route=None, follows_main=False,
 ) -> Tuple[Optional[Any], Optional[str], str]:
     """Top-level main-agent fallback chain for a ``provider: auto`` auxiliary call: auto tasks honour the
     user's main fallback policy before the built-in discovery chain."""
@@ -4617,16 +4621,23 @@ def _resolve_auto_route(
         return routed
     if task:
         fb_client, fb_model, fb_label = _try_configured_fallback_chain(
-            task, main_provider or "auto", reason="main provider unavailable", policy_model=main_model)
+            task, main_provider or "auto", reason="main provider unavailable", policy_model=main_model,
+            follows_main=True)
         if fb_client is not None:
-            return fb_client, fb_model, _fallback_provider_from_label(fb_label)
+            return _mark_resolution_fallback(fb_client), fb_model, _fallback_provider_from_label(fb_label)
     fb_client, fb_model, fb_label = _try_main_fallback_chain(
         task, main_provider or "auto", reason="main provider unavailable", policy_model=main_model)
     if fb_client is not None:
-        return fb_client, fb_model, fb_label
+        return _mark_resolution_fallback(fb_client), fb_model, fb_label
     if not _discovery_chain_allowed(main_provider, task):
         return None, None, ""
     return _try_discovery_chain()
+
+
+def _mark_resolution_fallback(client):
+    # A destination admitted during resolution is not a cacheable primary route.
+    client._hermes_aux_resolution_fallback = True
+    return client
 
 
 def _effective_provider_for_client(client: Any, fallback: str) -> str:
@@ -4932,6 +4943,8 @@ def _resolve_auto_branch(req: _ResolveRequest) -> _ResolveResult:
                      "auxiliary provider (using %r instead)", model, resolved)
         model = None
     routed_client, routed_model = _route_client(req, client, model or resolved)
+    if routed_client is not None and getattr(client, "_hermes_aux_resolution_fallback", False) is True:
+        _mark_resolution_fallback(routed_client)
     if routed_client is not None and effective_provider:
         try:
             setattr(routed_client, "_hermes_aux_effective_provider", effective_provider)
@@ -5972,6 +5985,8 @@ def _get_cached_client(
         # next probe dies in _compat_model() on stub attribute access, so check_fns flip to
         # False and vision tools vanish for the process lifetime (#87654).
         return client, model or default_model
+    if client is not None and getattr(client, "_hermes_aux_resolution_fallback", False) is True:
+        return client, default_model
     if client is not None:
         with _client_cache_lock:
             if cache_key not in _client_cache:
@@ -7222,7 +7237,7 @@ def _resolve_call_client(
             _explicit = (resolved_provider or "").strip().lower()
             if _explicit and _explicit not in {"auto", "openrouter", "custom"}:
                 fb_client, fb_model, fb_label = _try_configured_fallback_for_unavailable_client(
-                    task, _explicit, resolved_model or model)
+                    task, _explicit, resolved_model or model, main_runtime=main_runtime)
                 if fb_client is None:
                     nous_detail = nous_credential_failure_detail() if _explicit == "nous" else None
                     raise AuxiliaryClientUnavailable(
@@ -7570,6 +7585,7 @@ def _ladder_credential_rungs(
                 _LadderStep("call", (client, kwargs)), _credential_rung_accepts)
             if recovery_err is None:
                 return resp, None
+            first_err = recovery_err
         if _recover_provider_pool(pool_provider, recovery_err, failed_api_key=_client_api_key):
             logger.info("Auxiliary %s%s: recovered %s via credential-pool rotation after %s",
                         task or "call", tag, pool_provider, type(recovery_err).__name__)
@@ -7590,7 +7606,7 @@ def _ladder_credential_rungs(
 
 def _next_fallback_after_quarantine(
     task: Optional[str], resolved_provider: str, is_auto: bool, route: _LadderRoute,
-    failed_model: Optional[str], failure_scope: Any, *, task_chain_only: bool = False, policy_kwargs: dict,
+    failed_model: Optional[str], failure_scope: Any, *, task_chain_only: bool = False, selective: bool = False, policy_kwargs: dict,
 ) -> Tuple[Optional[Any], Optional[str], str]:
     """Next candidate after a fallback entry was quarantined mid-request (dead credential or a
     capacity error): remaining configured entries (task chain, then main chain on auto) before the
@@ -7606,7 +7622,7 @@ def _next_fallback_after_quarantine(
         fb = _try_main_fallback_chain(
             task, resolved_provider or "auto", reason=reason, failed_model=failed_model,
             failed_base_url=route.base_info, failure_scope=failure_scope, **policy_kwargs)
-    if fb[0] is None:
+    if fb[0] is None and not selective:
         fb = _try_payment_fallback(
             resolved_provider, task, reason=reason, failed_base_url=route.base_info,
             failure_scope=failure_scope, main_runtime=route.main_runtime)
@@ -7628,9 +7644,24 @@ def _ladder_provider_fallback(first_err: Exception, route: _LadderRoute):
     # Rate limits are included: after retries are exhausted, a 429 means the provider is at capacity. See
     # #52228. See #26803: daily token quota must fall back like a 402 credit error.
     is_auto = resolved_provider in {"auto", "", None}
+    from agent.error_classifier import FailoverReason, classify_api_error
+    from hermes_cli.config import load_config_readonly
+    from hermes_cli.fallback_config import auxiliary_reason_policy
+
+    runtime = _normalize_main_runtime(route.main_runtime)
+    main_route = (runtime.get("provider"), runtime.get("model"))
+    policy_provider = _effective_provider_for_client(route.client, main_route[0]) if is_auto else resolved_provider
+    follows_main = is_auto and not route.resolved_model
+    selective = auxiliary_reason_policy(load_config_readonly(), policy_provider, route.final_model,
+                                        main_route=main_route, follows_main=follows_main) is not None
+    failure_reason = classify_api_error(first_err, provider=policy_provider or "",
+                                        model=route.final_model or "", base_url=route.base_info or "").reason
     reason = next((label for predicate, label in _FALLBACK_REASONS if predicate(first_err)), None)
     is_capacity_error = any(
         predicate(first_err) for predicate, label in _FALLBACK_REASONS if label != "auth error")
+    if reason is None and selective and failure_reason in {FailoverReason.overloaded, FailoverReason.server_error}:
+        reason = failure_reason.value
+        is_capacity_error = True
     task_chain = _get_auxiliary_task_config(task).get("fallback_chain") if task else None
     has_task_fallback_chain = isinstance(task_chain, list) and bool(task_chain)
     explicit_auth_with_task_chain = (
@@ -7648,11 +7679,11 @@ def _ladder_provider_fallback(first_err: Exception, route: _LadderRoute):
         # WARNING, naming the endpoint, the budget and the knob: the only other trace of a slow
         # local model is the fallback provider's complaint about a model it never had (#89445).
         logger.warning("Auxiliary %s%s: request to %s timed out after %ss (raise auxiliary.%s.timeout "
-                       "for slow or reasoning models) on %s, trying fallback",
+                       "for slow or reasoning models) on %s",
                        task or "call", tag, route.base_info or resolved_provider, route.timeout,
                        task or "call", resolved_provider)
     else:
-        logger.info("Auxiliary %s%s: %s on %s (%s), trying fallback",
+        logger.info("Auxiliary %s%s: %s on %s (%s)",
                     task or "call", tag, reason, resolved_provider, first_err)
     # Skip only the failed model for model-specific failures; 401/402 are provider-wide, so
     # auth keeps skipping the credential surface, while billing is scoped to the endpoint:
@@ -7664,13 +7695,9 @@ def _ladder_provider_fallback(first_err: Exception, route: _LadderRoute):
         if reason == "payment error" and _custom_health_base_url(resolved_provider, route.base_info)
         else None
     )
-    from agent.error_classifier import classify_api_error
-    main_provider = _normalize_main_runtime(route.main_runtime).get("provider", "")
-    policy_provider = _effective_provider_for_client(route.client, main_provider) if is_auto else resolved_provider
     policy_kwargs = {
         "policy_provider": policy_provider, "policy_model": route.final_model,
-        "failure_reason": classify_api_error(first_err, provider=policy_provider or "",
-                                             model=route.final_model or "", base_url=route.base_info or "").reason,
+        "failure_reason": failure_reason, "main_route": main_route, "follows_main": follows_main,
     }
     fb_client, fb_model, fb_label = _try_configured_fallback_chain(
         task, resolved_provider or "auto", reason=reason, failed_model=_chain_failed_model,
@@ -7679,11 +7706,11 @@ def _ladder_provider_fallback(first_err: Exception, route: _LadderRoute):
         fb_client, fb_model, fb_label = _try_main_fallback_chain(
             task, resolved_provider or "auto", reason=reason, failed_model=_chain_failed_model,
             failed_base_url=route.base_info, failure_scope=_chain_failure_scope, **policy_kwargs)
-        if fb_client is None:
+        if fb_client is None and not selective:
             fb_client, fb_model, fb_label = _try_payment_fallback(
                 resolved_provider, task, reason=reason, failed_base_url=route.base_info,
                 failure_scope=_chain_failure_scope, main_runtime=route.main_runtime)
-    elif fb_client is None and not explicit_auth_with_task_chain:
+    elif fb_client is None and not (explicit_auth_with_task_chain or selective):
         fb_client, fb_model, fb_label = _try_main_agent_model_fallback(
             resolved_provider, task, reason=reason, failed_model=_chain_failed_model,
             failed_base_url=route.base_info, failure_scope=_chain_failure_scope)
@@ -7704,9 +7731,9 @@ def _ladder_provider_fallback(first_err: Exception, route: _LadderRoute):
             return fb_resp
         fb_client, fb_model, fb_label = _next_fallback_after_quarantine(
             task, resolved_provider, is_auto, route, _chain_failed_model, _chain_failure_scope,
-            task_chain_only=explicit_auth_with_task_chain, policy_kwargs=policy_kwargs)
+            task_chain_only=explicit_auth_with_task_chain, selective=selective, policy_kwargs=policy_kwargs)
     # All fallback layers exhausted — one user-visible warning, then re-raise.
-    logger.warning("Auxiliary %s%s: %s on %s and all fallbacks exhausted "
+    logger.warning("Auxiliary %s%s: %s on %s and no fallback result was available "
                    # All fallback layers exhausted — emit a single user-visible warning so the operator
                    # knows aux task is about to fail. (#26882) The error itself is re-raised below.
                    # (#26882)

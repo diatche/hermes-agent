@@ -906,9 +906,22 @@ def _by_transport(c: _Ctx) -> Optional[Verdict]:
     msg = c.msg
     # Cert failure → fail fast (checked first: also contains "[ssl:"); transient
     # alert → retry, before disconnects so a flaky handshake never compresses.
-    ssl = _first_match(msg, ((_SSL_CERT_VERIFY_PATTERNS, _V_SSL_CERT), (_SSL_TRANSIENT_PATTERNS, _V_TIMEOUT)))
-    if ssl is not None:
-        return ssl
+    from ssl import SSLCertVerificationError
+
+    # SDKs can replace the transport's message with "Connection error." Follow explicit causes
+    # only: an unrelated exception being handled is not evidence about this request.
+    cause = c.error
+    seen: set[int] = set()
+    while cause is not None and id(cause) not in seen:
+        seen.add(id(cause))
+        if isinstance(cause, SSLCertVerificationError) or any(
+            pattern in str(cause).lower() for pattern in _SSL_CERT_VERIFY_PATTERNS
+        ):
+            return _V_SSL_CERT
+        cause = cause.__cause__
+    ssl_verdict = _first_match(msg, ((_SSL_CERT_VERIFY_PATTERNS, _V_SSL_CERT), (_SSL_TRANSIENT_PATTERNS, _V_TIMEOUT)))
+    if ssl_verdict is not None:
+        return ssl_verdict
     # Disconnect + large session → probable overflow rejection, not a hiccup.
     if any(p in msg for p in _SERVER_DISCONNECT_PATTERNS) and not c.status_code:
         # Reasoning models: far more likely the gateway idle-killed a long

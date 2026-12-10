@@ -156,6 +156,7 @@ def runtime_failure_reason(error: Exception) -> FailoverReason | None:
     import ssl
 
     import httpx
+    from openai import APIConnectionError, APIStatusError
 
     from agent.error_classifier import FailoverReason, classify_api_error
     from hermes_cli.auth import is_rate_limited_auth_error
@@ -171,6 +172,9 @@ def runtime_failure_reason(error: Exception) -> FailoverReason | None:
         # A token endpoint's 404/400 is not evidence that the *model* is unavailable.
         if error.status_code in (402, 429) or 500 <= error.status_code < 600:
             return classify_api_error(error, provider=error.provider).reason
+
+    if isinstance(error, (APIStatusError, APIConnectionError)):
+        return classify_api_error(error).reason
 
     # Auth adapters can wrap transport errors. Look through explicit causes only; an unrelated
     # exception in an exception handler must not turn a terminal credential failure into timeout.
@@ -206,28 +210,34 @@ def runtime_fallback_candidates(
             if "_fallback_on" in entry else legacy_allowed)]
 
 
-def auxiliary_fallback_candidates(config, provider, model, reason, *, task_chain=None):
-    """Apply opted-in policy to an aux chain using the same failed model route.
-
-    A separately routed task keeps its own chain; an auto task borrowing the main chain
-    observes the exact scoped override. Unrestricted configurations keep the old aux ladder.
-    """
+def auxiliary_reason_policy(config, provider, model, *, main_route=None, follows_main=False):
+    """Selected reason policy for an auxiliary route, or None for an independent task."""
     if "fallback_on" not in config and not config.get("fallback_routes"):
-        return task_chain if task_chain is not None else get_fallback_chain(config)
+        return None
     failed = primary_identity(provider, model, config)
     route = _matching_route(config, failed)
-    policy = route if route is not None and "fallback_on" in route else config
+    if route is not None and "fallback_on" in route:
+        return route
+    if "fallback_on" not in config:
+        return None
+    saved = config.get("model")
+    saved = saved if isinstance(saved, dict) else {}
+    main_provider, main_model = main_route or (None, None)
+    main = primary_identity(main_provider or saved.get("provider"),
+                            main_model or saved.get("default") or saved.get("model"), config)
+    return config if route is not None or follows_main or (all(failed) and failed == main) else None
+
+
+def auxiliary_fallback_candidates(config, provider, model, reason, *, task_chain=None,
+                                  main_route=None, follows_main=False):
+    """Gate the task chain against the live main route, not the saved default."""
     if task_chain is None:
-        chain = (select_fallback_chain(config, provider, model) if route is not None and "fallback_on" in policy
+        route = _matching_route(config, primary_identity(provider, model, config))
+        chain = (select_fallback_chain(config, provider, model) if route is not None and "fallback_on" in route
                  else select_global_fallback_chain(config))
     else:
-        if "fallback_on" not in policy:
-            return task_chain
-        main = config.get("model")
-        main_identity = (primary_identity(main.get("provider"), main.get("default") or main.get("model"), config)
-                         if isinstance(main, dict) else ("", ""))
-
-        if route is None and (not all(failed) or failed != main_identity):
+        policy = auxiliary_reason_policy(config, provider, model, main_route=main_route, follows_main=follows_main)
+        if policy is None:
             return task_chain
         chain = _apply_reason_policy([entry for entry in task_chain if isinstance(entry, dict)], policy)
     return [entry for entry in chain if fallback_reason_allowed(entry, reason)]

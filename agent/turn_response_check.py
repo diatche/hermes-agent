@@ -280,10 +280,18 @@ def retry_invalid_response(
             return _verdict("continue")
     retry_count += 1
 
-    # Use the structured reason when present; don't guess from an empty/malformed reply.
-    fallback_kwargs = {"policy_reason": _soft.reason} if _soft is not None else {}
-    if agent._fallback_index < len(agent._fallback_chain):
-        agent._buffer_diagnostic_status("⚠️ Empty/malformed response — switching to fallback...")
+    # No reason is inferred from an otherwise unclassified empty/malformed reply.
+    policy_reason = _soft.reason if _soft is not None else None
+    if policy_reason is None and agent.api_mode == "codex_responses" and getattr(response, "status", None) == "incomplete":
+        details = getattr(response, "incomplete_details", None)
+        incomplete = details.get("reason") if isinstance(details, dict) else getattr(details, "reason", None)
+        if incomplete == "max_output_tokens":
+            policy_reason = FailoverReason.incomplete_response
+    if policy_reason is None:
+        evidence = invalid_response_failure_reason(response)
+        if evidence != "invalid_response":
+            policy_reason = FailoverReason(evidence)
+    fallback_kwargs = {"policy_reason": policy_reason} if policy_reason is not None else {}
     if agent._try_activate_fallback(**fallback_kwargs):
         active_system_prompt = _arm_fallback_restart(
             agent, api_messages, active_system_prompt, _retry)
@@ -300,8 +308,6 @@ def retry_invalid_response(
     agent._buffer_vprint(f"   ⏱️  {_failure_hint}")
 
     if retry_count >= max_retries:
-        if agent._has_pending_fallback():
-            agent._buffer_diagnostic_status(f"⚠️ Max retries ({max_retries}) for invalid responses — trying fallback...")
         if agent._try_activate_fallback(**fallback_kwargs):
             active_system_prompt = _arm_fallback_restart(
                 agent, api_messages, active_system_prompt, _retry)

@@ -620,7 +620,7 @@ class TestCompressContextForwarderOwnsTimeout:
         )
         monkeypatch.setattr(
             "agent.conversation_compression.resolve_compression_fallback_route",
-            lambda: None,
+            lambda _agent: None,
         )
         monkeypatch.setattr(
             "agent.portal_tags.get_conversation_context",

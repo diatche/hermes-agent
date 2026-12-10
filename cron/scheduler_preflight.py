@@ -83,13 +83,13 @@ def _cron_preflight_enabled(cfg: dict) -> bool:
 
 def _preflight_check_provider_key(job: dict, cfg: dict) -> Optional[str]:
     """READ-ONLY probe: would provider resolution fail for lack of a key? Mirrors run_job's
-    requested-provider computation. Skipped when the job has a fallback chain — auth-fallback may
-    legitimately rescue a missing primary key. For auto detection, the probe's failure may be
-    the first evidence of which primary's scoped policy applies."""
+    requested-provider computation. Legacy chains may rescue any missing key; selective chains
+    must admit the actual failure, including one detected while resolving an auto primary."""
     try:
         provider, model = _sched._job_primary_route(job, cfg)
         needs_detection = provider == "auto" and cfg.get("fallback_routes")
-        if not needs_detection and _sched._job_fallback_chain(job, cfg, provider=provider, model=model):
+        chain = _sched._job_fallback_chain(job, cfg, provider=provider, model=model) or []
+        if not needs_detection and any("_fallback_on" not in entry for entry in chain):
             return None
     except Exception:
         return None  # fail-open: never block on a preflight-internal error
@@ -106,8 +106,15 @@ def _preflight_check_provider_key(job: dict, cfg: dict) -> Optional[str]:
             kwargs["explicit_base_url"] = job.get("base_url")
         resolve_runtime_provider(**kwargs)
     except AuthError as exc:
-        if needs_detection and _sched._job_fallback_chain(
-                job, cfg, provider=provider, model=model, detected_provider=exc.provider):
+        from hermes_cli.fallback_config import runtime_failure_reason, runtime_fallback_candidates
+        from agent.error_classifier import FailoverReason
+
+        if needs_detection:
+            chain = _sched._job_fallback_chain(job, cfg, provider=provider, model=model,
+                                               detected_provider=exc.provider) or []
+        if runtime_fallback_candidates(chain, exc, legacy_allowed=True):
+            return None
+        if runtime_failure_reason(exc) not in {FailoverReason.auth, FailoverReason.auth_permanent}:
             return None
         if is_rate_limited_auth_error(exc):
             # Quota/rate-limit is not a missing credential: let the real path report it and hold
