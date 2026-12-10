@@ -967,6 +967,7 @@ def check_config_version(*, raise_on_parse_error: bool = False) -> Tuple[int, in
 # intentionally absent from DEFAULT_CONFIG (omitted when unused / alternate schema forms).
 _EXTRA_KNOWN_ROOT_KEYS = {
     "custom_providers",  # legacy list form; modern equivalent is providers: {}
+    "fallback_on",       # absence preserves legacy fallback behavior
     "fallback_model",    # optional single dict or chain list; omitted when disabled
     "mcp_servers",       # MCP server definitions written by setup/tools flows
     "image_gen",         # agent/image_gen_registry.py

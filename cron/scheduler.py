@@ -161,6 +161,8 @@ def _fallback_chain_phrase(job: Optional[dict] = None) -> str:
     except Exception:
         return "No backup provider succeeded either."
     if chain:
+        if any("_fallback_on" in entry for entry in chain):
+            return "No backup result was available under this job’s fallback policy."
         return "No backup provider succeeded either."
     if job is not None and _job_route_pinned(job):
         return (

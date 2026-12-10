@@ -2013,7 +2013,8 @@ def try_activate_fallback(agent, reason: "FailoverReason | None" = None, reset_a
     # cooldown alone so a subsequent permitted failure can still activate it.
     gate_reason = policy_reason if policy_reason is not None else reason
     pending = agent._fallback_chain[agent._fallback_index:]
-    if pending and not any(fallback_reason_allowed(entry, gate_reason) for entry in pending):
+    candidates = pending or agent._fallback_chain
+    if candidates and not any(fallback_reason_allowed(entry, gate_reason) for entry in candidates):
         return False
     if switch_deferred_by_reset(agent, reason, reset_at):
         return False
