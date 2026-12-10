@@ -2287,8 +2287,8 @@ def _resolve_runtime_with_fallback(resolve_kwargs: dict | None = None) -> _Runti
     from hermes_cli.runtime_provider import resolve_runtime_provider
     try:
         return _RuntimeFallbackResolution(resolve_runtime_provider(**(resolve_kwargs or {})), None, False)
-    except AuthError as primary_exc:
-        from hermes_cli.fallback_config import select_fallback_chain
+    except Exception as primary_exc:
+        from hermes_cli.fallback_config import runtime_fallback_candidates, select_fallback_chain
         from hermes_cli.runtime_provider import resolve_requested_provider
         kwargs = resolve_kwargs or {}
         primary_provider = resolve_requested_provider(kwargs.get("requested"))
@@ -2298,7 +2298,7 @@ def _resolve_runtime_with_fallback(resolve_kwargs: dict | None = None) -> _Runti
         chain = select_fallback_chain(
             cfg, primary_provider, kwargs.get("target_model"),
             default_chain=_load_fallback_model() or [])
-        for entry in chain:
+        for entry in runtime_fallback_candidates(chain, primary_exc, legacy_allowed=isinstance(primary_exc, AuthError)):
             fb_provider = str(entry.get("provider") or "").strip() if isinstance(entry, dict) else ""
             fb_model = str(entry.get("model") or "").strip() if isinstance(entry, dict) else ""
             if not fb_provider or not fb_model:
@@ -2318,7 +2318,8 @@ def _resolve_runtime_with_fallback(resolve_kwargs: dict | None = None) -> _Runti
                 from hermes_cli.auth import primary_failure_wording
                 logging.getLogger(__name__).warning(
                     "Primary %s (%s), falling back to %s model %s",
-                    primary_failure_wording(primary_exc)[0], primary_exc, fb_provider, fb_model)
+                    primary_failure_wording(primary_exc)[0] if isinstance(primary_exc, AuthError) else "resolution failed",
+                    primary_exc, fb_provider, fb_model)
                 return _RuntimeFallbackResolution(runtime, fb_model, True)
             except Exception:
                 continue

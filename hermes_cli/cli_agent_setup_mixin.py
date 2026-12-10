@@ -359,20 +359,18 @@ class CLIAgentSetupMixin:
             logger.debug("free tier availability notice skipped: %s", exc)
 
     def _resolve_fallback_runtime(self, primary_exc):
-        """Primary provider resolution failed: on an AuthError try each fallback entry in
+        """Primary provider resolution failed: try each permitted fallback entry in
         order and switch the CLI's requested_provider/model to the first that resolves.
-        None when the error is not auth-related or no fallback resolves."""
+        None when the policy denies the failure or no fallback resolves."""
         from cli import _cprint, logger
         from hermes_cli.auth import AuthError, primary_failure_wording
         from hermes_cli.runtime_provider import resolve_runtime_provider
-        if not isinstance(primary_exc, AuthError):
-            return None
-        from hermes_cli.fallback_config import current_cli_fallback_chain
+        from hermes_cli.fallback_config import current_cli_fallback_chain, runtime_fallback_candidates
         primary_provider = (getattr(primary_exc, "provider", None)
                             if self.requested_provider == "auto" else self.requested_provider)
         fallback_primary = getattr(self, "_fallback_primary_route", None) or (primary_provider, self.model)
         _fb_chain = self._fallback_model = current_cli_fallback_chain(fallback_primary, self._fallback_model)
-        for _fb in _fb_chain:
+        for _fb in runtime_fallback_candidates(_fb_chain, primary_exc, legacy_allowed=isinstance(primary_exc, AuthError)):
             _fb_provider = (_fb.get("provider") or "").strip().lower()
             _fb_model = (_fb.get("model") or "").strip()
             if not _fb_provider or not _fb_model:
@@ -388,7 +386,8 @@ class CLIAgentSetupMixin:
                 if _fb_api_key:
                     _fb_kwargs["explicit_api_key"] = _fb_api_key
                 runtime = resolve_runtime_provider(**_fb_kwargs)
-                _why_log, _why = primary_failure_wording(primary_exc)  # #117482: quota is not auth
+                _why_log, _why = (primary_failure_wording(primary_exc) if isinstance(primary_exc, AuthError)
+                                  else ("resolution failed", "Primary provider unavailable"))
                 logger.warning(
                     "Primary provider %s (%s). Falling through to fallback: %s/%s",
                     _why_log, primary_exc, _fb_provider, _fb_model)

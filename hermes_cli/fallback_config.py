@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from agent.error_classifier import FailoverReason
 
 logger = logging.getLogger(__name__)
 
@@ -120,6 +123,116 @@ def get_fallback_chain(config: dict[str, Any] | None) -> list[dict[str, Any]]:
     return chain
 
 
+def _apply_reason_policy(chain: list[dict[str, Any]], policy: dict[str, Any]) -> list[dict[str, Any]]:
+    if "fallback_on" not in policy:
+        return chain
+    from agent.error_classifier import FailoverReason
+
+    reasons = policy["fallback_on"]
+    valid = {reason.value for reason in FailoverReason}
+    if not isinstance(reasons, list) or any(not isinstance(r, str) or r not in valid for r in reasons):
+        logger.warning("fallback_on must be a list of known failure reasons; disabling the selected fallback chain")
+        return []
+    if not reasons:
+        return []
+    allowed = tuple(dict.fromkeys(reasons))
+    # Carry the original policy through cached agents, cron admission and inherited delegation.
+    return [{**entry, "_fallback_on": allowed} for entry in chain]
+
+
+def fallback_reason_allowed(entry: dict[str, Any], reason: FailoverReason | None) -> bool:
+    """An unrestricted chain retains legacy behavior, including unclassified failures."""
+    return "_fallback_on" not in entry or (reason is not None and reason.value in entry["_fallback_on"])
+
+
+def select_global_fallback_chain(config: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Effective global policy, separate from raw chain reads used by fallback editors."""
+    return _apply_reason_policy(get_fallback_chain(config), config or {})
+
+
+def runtime_failure_reason(error: Exception) -> FailoverReason | None:
+    """Map credential resolution failures without treating configuration bugs as network errors."""
+    import socket
+    import ssl
+
+    import httpx
+
+    from agent.error_classifier import FailoverReason, classify_api_error
+    from hermes_cli.auth import is_rate_limited_auth_error
+    from hermes_cli.auth_constants import AuthError
+
+    if is_rate_limited_auth_error(error):
+        return FailoverReason.rate_limit
+    if isinstance(error, AuthError) and (error.relogin_required or error.code in {
+        "invalid_grant", "invalid_token", "invalid_refresh_token", "refresh_token_reused",
+    }):
+        return FailoverReason.auth_permanent
+    if isinstance(error, AuthError) and error.status_code is not None:
+        # A token endpoint's 404/400 is not evidence that the *model* is unavailable.
+        if error.status_code in (402, 429) or 500 <= error.status_code < 600:
+            return classify_api_error(error, provider=error.provider).reason
+
+    # Auth adapters can wrap transport errors. Look through explicit causes only; an unrelated
+    # exception in an exception handler must not turn a terminal credential failure into timeout.
+    cur: BaseException | None = error
+    seen: set[int] = set()
+    reason = None
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, ssl.SSLCertVerificationError):
+            return FailoverReason.ssl_cert_verification
+        if isinstance(cur, (httpx.NetworkError, httpx.TimeoutException, httpx.RemoteProtocolError,
+                            socket.gaierror, ConnectionError, TimeoutError)):
+            classified = classify_api_error(cur).reason
+            if classified is FailoverReason.ssl_cert_verification:
+                return classified
+            reason = FailoverReason.timeout
+        elif isinstance(cur, httpx.HTTPStatusError) and reason is None:
+            status = cur.response.status_code
+            if status in (402, 429) or 500 <= status < 600:
+                reason = classify_api_error(AuthError(str(cur), status_code=status)).reason
+        cur = cur.__cause__
+    if reason is None and isinstance(error, AuthError):
+        return FailoverReason.auth
+    return reason
+
+
+def runtime_fallback_candidates(
+    chain: list[dict[str, Any]], error: Exception, *, legacy_allowed: bool,
+) -> list[dict[str, Any]]:
+    """Filter providers before resolving any backup credentials; keep caller-specific legacy behavior."""
+    reason = runtime_failure_reason(error) if any("_fallback_on" in entry for entry in chain) else None
+    return [entry for entry in chain if (fallback_reason_allowed(entry, reason)
+            if "_fallback_on" in entry else legacy_allowed)]
+
+
+def auxiliary_fallback_candidates(config, provider, model, reason, *, task_chain=None):
+    """Apply opted-in policy to an aux chain using the same failed model route.
+
+    A separately routed task keeps its own chain; an auto task borrowing the main chain
+    observes the exact scoped override. Unrestricted configurations keep the old aux ladder.
+    """
+    if "fallback_on" not in config and not config.get("fallback_routes"):
+        return task_chain if task_chain is not None else get_fallback_chain(config)
+    failed = primary_identity(provider, model, config)
+    route = _matching_route(config, failed)
+    policy = route if route is not None and "fallback_on" in route else config
+    if task_chain is None:
+        chain = (select_fallback_chain(config, provider, model) if route is not None and "fallback_on" in policy
+                 else select_global_fallback_chain(config))
+    else:
+        if "fallback_on" not in policy:
+            return task_chain
+        main = config.get("model")
+        main_identity = (primary_identity(main.get("provider"), main.get("default") or main.get("model"), config)
+                         if isinstance(main, dict) else ("", ""))
+
+        if route is None and (not all(failed) or failed != main_identity):
+            return task_chain
+        chain = _apply_reason_policy([entry for entry in task_chain if isinstance(entry, dict)], policy)
+    return [entry for entry in chain if fallback_reason_allowed(entry, reason)]
+
+
 def current_cli_fallback_chain(primary, last_selected):
     """A successful read (including rule removal) supersedes the shell's last selection."""
     from hermes_cli.config_effective import load_user_config_effective
@@ -144,7 +257,9 @@ def select_fallback_chain(
     config = config or {}
     routes = config.get("fallback_routes")
     if not isinstance(routes, list) or not routes:
-        return get_fallback_chain(config if default_chain is None else {"fallback_providers": default_chain})
+        if default_chain is not None:
+            return _apply_reason_policy(get_fallback_chain({"fallback_providers": default_chain}), config)
+        return select_global_fallback_chain(config)
     primary = config.get("model") or {}
     if isinstance(primary, str):
         primary = {"default": primary}
@@ -152,19 +267,16 @@ def select_fallback_chain(
         provider = provider or primary.get("provider")
         model = model or primary.get("default") or primary.get("model")
     identity = primary_identity(provider, model, config)
-    for route in routes:
-        if not isinstance(route, dict) or not isinstance(route.get("when"), dict):
-            continue
-        when = route["when"]
-        if not all(identity) or identity != primary_identity(when.get("provider"), when.get("model"), config):
-            continue
+    route = _matching_route(config, identity)
+    if route is not None:
         declared = route.get("fallback_providers")
         if not isinstance(declared, list):
             logger.warning("Matching fallback route %s/%s requires a fallback_providers list; disabling fallback",
                            *identity)
             return []
-        return get_fallback_chain({"fallback_providers": declared})
-    return get_fallback_chain(config)
+        policy = route if "fallback_on" in route else config
+        return _apply_reason_policy(get_fallback_chain({"fallback_providers": declared}), policy)
+    return select_global_fallback_chain(config)
 
 
 def primary_identity(provider: Any, model: Any, config: dict | None = None) -> tuple[str, str]:
@@ -193,16 +305,17 @@ def primary_identity(provider: Any, model: Any, config: dict | None = None) -> t
     return provider, normalize_model_for_provider(model, provider) if model and provider else model
 
 
+def _matching_route(config: dict, identity: tuple[str, str]) -> dict | None:
+    routes = config.get("fallback_routes")
+    if not all(identity) or not isinstance(routes, list):
+        return None
+    return next((route for route in routes if isinstance(route, dict) and isinstance(route.get("when"), dict)
+                 and primary_identity(route["when"].get("provider"), route["when"].get("model"), config) == identity), None)
+
+
 def matching_fallback_route(config: dict, provider: Any, model: Any) -> bool:
     """Distinguish an explicit (possibly empty) policy from the legacy no-match path."""
-    identity = primary_identity(provider, model, config)
-    routes = config.get("fallback_routes")
-    if not isinstance(routes, list):
-        return False
-    return bool(all(identity) and any(
-        isinstance(route, dict) and isinstance(route.get("when"), dict)
-        and primary_identity(route["when"].get("provider"), route["when"].get("model"), config) == identity
-        for route in routes))
+    return _matching_route(config, primary_identity(provider, model, config)) is not None
 
 
 def agent_primary_route(agent: Any) -> tuple[str | None, str | None]:

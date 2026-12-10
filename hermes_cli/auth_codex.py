@@ -439,7 +439,8 @@ def _codex_refresh_failure_error(response: "httpx.Response") -> AuthError:
     relogin_required = (
         code in {"invalid_grant", "invalid_token", "invalid_request", "refresh_token_reused"}
         or response.status_code in {401, 403})
-    return _codex_err(message, code, relogin=relogin_required)
+    return AuthError(message, provider="openai-codex", code=code, relogin_required=relogin_required,
+                     status_code=response.status_code)
 
 
 def refresh_codex_oauth_pure(

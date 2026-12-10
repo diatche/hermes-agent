@@ -133,13 +133,13 @@ def _job_fallback_chain(job: dict, cfg: Any, *, provider=None, model=None, detec
     borrows the unrelated global chain. An endpoint pin remains exact because fallback routes do
     not express endpoint identity. Same-provider credential-pool rotation is separate.
     """
-    from hermes_cli.fallback_config import get_fallback_chain, matching_fallback_route, select_fallback_chain
+    from hermes_cli.fallback_config import matching_fallback_route, select_fallback_chain, select_global_fallback_chain
 
     provider, model = _job_primary_route(job, cfg, provider=provider, model=model)
     if provider == "auto":
         # Auto is a request for discovery, not an exact primary identity.
         if not detected_provider or detected_provider == "auto":
-            return None if _job_route_pinned(job) else get_fallback_chain(cfg)
+            return None if _job_route_pinned(job) else select_global_fallback_chain(cfg)
         provider = detected_provider
     if not _job_route_pinned(job):
         return select_fallback_chain(cfg, provider, model)
@@ -1776,17 +1776,15 @@ def _resolve_job_runtime(job: dict, job_id: str, jc: _CronJobConfig) -> tuple[di
         # OAuth refresh); anything else re-raises.
         is_auth = isinstance(resolve_exc, AuthError)
         is_transient_net = _is_transient_provider_resolve_error(resolve_exc)
-        if not (is_auth or is_transient_net):
-            raise RuntimeError(format_runtime_provider_error(resolve_exc)) from resolve_exc
-
+        from hermes_cli.fallback_config import runtime_fallback_candidates
         chain = _job_fallback_chain(job, jc.cfg, provider=requested, model=model,
                                     detected_provider=getattr(resolve_exc, "provider", None)) or []
+        candidates = runtime_fallback_candidates(chain, resolve_exc, legacy_allowed=is_auth or is_transient_net)
+        if not candidates:
+            raise RuntimeError(format_runtime_provider_error(resolve_exc)) from resolve_exc
         logger.warning(
-            "Job '%s': primary provider resolve failed (%s: %s), %s",
-            job_id, "auth" if is_auth else "transient network", resolve_exc,
-            "trying fallback" if chain else (
-                "not falling back: the job is pinned" if _job_route_pinned(job) else "no fallback configured"))
-        for entry in chain:
+            "Job '%s': primary provider resolve failed (%s), trying fallback", job_id, resolve_exc)
+        for entry in candidates:
             if not isinstance(entry, dict):
                 continue
             fb_provider = str(entry.get("provider") or "").strip()

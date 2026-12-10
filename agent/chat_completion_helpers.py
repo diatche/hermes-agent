@@ -2002,11 +2002,19 @@ def _buffer_fallback_notice(agent, notice: str) -> None:
         agent._pending_fallback_notice = [str(pending), notice] if pending else [notice]
 
 
-def try_activate_fallback(agent, reason: "FailoverReason | None" = None, reset_at=None) -> bool:
+def try_activate_fallback(agent, reason: "FailoverReason | None" = None, reset_at=None, *,
+                          policy_reason: "FailoverReason | None" = None) -> bool:
     """Switch to the next fallback model/provider in the chain; False when exhausted. Swaps client,
     model slug and provider in place so the retry loop continues on the new backend; client
     construction goes through resolve_provider_client (no duplicated provider→key mappings)."""
     from agent.fallback_cooldown import _arm_rate_limit_cooldown, switch_deferred_by_reset
+    from hermes_cli.fallback_config import fallback_reason_allowed, resolve_entry_api_key
+    # A policy refusal is not a backup attempt or an exhausted chain. Leave its cursor and
+    # cooldown alone so a subsequent permitted failure can still activate it.
+    gate_reason = policy_reason if policy_reason is not None else reason
+    pending = agent._fallback_chain[agent._fallback_index:]
+    if pending and not any(fallback_reason_allowed(entry, gate_reason) for entry in pending):
+        return False
     if switch_deferred_by_reset(agent, reason, reset_at):
         return False
     cooldown_seconds = _arm_rate_limit_cooldown(agent, reason, reset_at=reset_at)
@@ -2015,6 +2023,8 @@ def try_activate_fallback(agent, reason: "FailoverReason | None" = None, reset_a
             return _fallback_chain_exhausted(agent, reason)
         fb = agent._fallback_chain[agent._fallback_index]
         agent._fallback_index += 1
+        if not fallback_reason_allowed(fb, gate_reason):
+            continue
         fb_key = _fallback_entry_key(fb)
         if getattr(agent, "_unavailable_fallback_keys", None) is None:
             agent._unavailable_fallback_keys = set()
@@ -2026,7 +2036,7 @@ def try_activate_fallback(agent, reason: "FailoverReason | None" = None, reset_a
 
         try:
             from agent.auxiliary_client import resolve_provider_client
-            from hermes_cli.fallback_config import resolve_entry_api_key
+
             # Pass the entry's base_url/api_key so custom endpoints (Ollama Cloud) resolve instead
             # of falling through to OpenRouter defaults.
             fb_base_url_hint = (fb.get("base_url") or "").strip() or None
