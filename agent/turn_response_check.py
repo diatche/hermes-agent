@@ -280,10 +280,11 @@ def retry_invalid_response(
             return _verdict("continue")
     retry_count += 1
 
-    # Eager fallback: empty/malformed responses often mean rate limiting.
+    # Use the structured reason when present; don't guess from an empty/malformed reply.
+    fallback_kwargs = {"policy_reason": _soft.reason} if _soft is not None else {}
     if agent._fallback_index < len(agent._fallback_chain):
         agent._buffer_diagnostic_status("⚠️ Empty/malformed response — switching to fallback...")
-    if agent._try_activate_fallback():
+    if agent._try_activate_fallback(**fallback_kwargs):
         active_system_prompt = _arm_fallback_restart(
             agent, api_messages, active_system_prompt, _retry)
         retry_count = 0
@@ -301,7 +302,7 @@ def retry_invalid_response(
     if retry_count >= max_retries:
         if agent._has_pending_fallback():
             agent._buffer_diagnostic_status(f"⚠️ Max retries ({max_retries}) for invalid responses — trying fallback...")
-        if agent._try_activate_fallback():
+        if agent._try_activate_fallback(**fallback_kwargs):
             active_system_prompt = _arm_fallback_restart(
                 agent, api_messages, active_system_prompt, _retry)
             retry_count = 0

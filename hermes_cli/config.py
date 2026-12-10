@@ -3282,6 +3282,7 @@ def _coerce_config_set_value(key: str, value: str) -> Any:
 # so the guardrail holds before anything is on disk (#114471: `model.aliases notamap`).
 _KNOWN_CONTAINER_TYPES = {
     "custom_providers": "list",
+    "fallback_on": "list",
     "providers": "mapping",
     "model.aliases": "mapping",
     "model_aliases": "mapping",

@@ -439,6 +439,8 @@ def primary_failure_wording(error: Exception) -> tuple[str, str]:
     operators hunting for an expired token (#117482), so it reads as quota at every surface."""
     if is_rate_limited_auth_error(error):
         return "rate-limited (429)", "Primary provider quota exhausted"
+    if isinstance(error, AuthError) and not error.relogin_required and (error.status_code or 0) >= 500:
+        return f"unavailable ({error.status_code})", "Primary provider unavailable"
     return "auth failed", "Primary auth failed"
 
 

@@ -204,14 +204,19 @@ Hermes supports a configured fallback provider chain — a list of `(provider, m
    - Resets retry count to 0 and continues the loop
 
 4. **Config flow**:
-   - CLI: reads the fallback chain via `hermes_cli/fallback_config.get_fallback_chain()` → passes to `AIAgent(fallback_model=...)`
+   - CLI: selects the effective primary's policy via `hermes_cli/fallback_config.select_fallback_chain()` → passes to `AIAgent(fallback_model=...)`
    - Gateway: `gateway/run_config_loaders.py._load_fallback_model()` reads `config.yaml` → passes to `AIAgent`
    - Validation: both `provider` and `model` keys must be non-empty, or fallback is disabled
 
-### What does NOT support fallback
+The selected chain carries its `fallback_on` policy through agent construction and turn-boundary
+refresh. `runtime_fallback_candidates()` checks a resolution failure before opening any backup
+credentials; mid-turn activation checks `FailoverReason` before changing the chain cursor or cooldown.
+An unclassified failure does not satisfy a selective policy. A denied switch leaves the primary
+failure on the existing reporting path.
 
-- **Subagent delegation** (`tools/delegate_tool.py`): subagents inherit the parent's provider but not the fallback config
-- **Auxiliary tasks**: use their own independent provider auto-detection chain (see Auxiliary model routing above)
+Unpinned delegated children inherit the parent's chain and its policy unless the child has its own
+configured chain. Auxiliary chains that use the same model route honor the reason policy while
+independently routed auxiliary tasks keep their existing fallback settings.
 
 Cron jobs support the selected fallback policy at credential resolution and mid-run. Unpinned jobs inherit a matching `fallback_routes` policy or the global `fallback_providers` / legacy `fallback_model` chain. A provider/model-pinned job may use only an explicitly matching scoped route; it never borrows the unrelated global chain. A `base_url`-pinned job gets no chain because scoped routes do not identify endpoints. See [Cron Internals](./cron-internals.md).
 

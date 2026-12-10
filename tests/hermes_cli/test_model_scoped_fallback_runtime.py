@@ -50,6 +50,7 @@ def test_scoped_chain_activates_real_client_and_restores_primary(tmp_path, monke
                          "backup-lan": {"base_url": url, "api_key": "fixture"}},
            "fallback_providers": [{"provider": "never-contacted", "model": "global"}],
            "fallback_routes": [{"when": {"provider": "primary-lan", "model": "primary-model"},
+                                "fallback_on": ["overloaded"],
                                 "fallback_providers": chain}]}
     (tmp_path / "config.yaml").write_text(yaml.safe_dump(cfg))
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
@@ -63,6 +64,9 @@ def test_scoped_chain_activates_real_client_and_restores_primary(tmp_path, monke
                             requested_provider="primary-lan", api_key=runtime["api_key"], base_url=url,
                             quiet_mode=True, skip_context_files=True, skip_memory=True,
                             fallback_model=select_fallback_chain(cfg, "primary-lan", "primary-model"))
+        assert not agent._try_activate_fallback(FailoverReason.auth_permanent)
+        assert agent.model == "primary-model"
+        assert not requests
         assert agent._try_activate_fallback(FailoverReason.overloaded)
         response = agent.client.chat.completions.create(
             model=agent.model, messages=[{"role": "user", "content": "Check backup route."}])

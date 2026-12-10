@@ -99,7 +99,42 @@ wildcard. Use a named custom provider's configured identity, not the generic `cu
   effective primary (including cron-wide defaults), or the global chain if no route matches.
   Provider/model-pinned jobs use only an exact match and skip `auto` destinations; a pinned
   `base_url` never falls back. Delegated children use `delegation.fallback_providers` when set;
-  otherwise only unpinned children inherit the parent's chain. Auxiliary-task settings remain independent.
+  otherwise only unpinned children inherit the parent's chain and its reason policy.
+
+### Fall back only for selected failures
+
+Set `fallback_on` to an allowlist of Hermes failure reason IDs. For example, use a paid
+OpenAI API backup for a Codex subscription's quota, capacity, or connectivity failures,
+but leave broken credentials visible so you can re-authenticate:
+
+```yaml
+fallback_routes:
+  - when:
+      provider: openai-codex
+      model: gpt-5.6-sol
+    fallback_on: [billing, rate_limit, upstream_rate_limit, overloaded, server_error,
+                  timeout, upstream_blocked, model_entitlement, incomplete_response]
+    fallback_providers:
+      - provider: openai-api
+        model: gpt-5.6-sol
+```
+
+- A top-level `fallback_on` applies to the global chain and is inherited by routes without
+  their own list. A route's list replaces the top-level list; the lists are not merged.
+- If neither list is present, existing fallback behavior is unchanged. An empty `fallback_on: []`
+  disables fallback. An invalid list or unknown reason ID disables the selected chain with a
+  warning; Hermes does not try the global chain instead.
+- Hermes checks the reason before resolving backup credentials or sending a request. A missing
+  or revoked refresh token, required re-login, or rejected credential is `auth` or `auth_permanent`,
+  not `timeout`. Transient connection, DNS, and read failures during resolution can be `timeout`,
+  while TLS certificate verification failures are separate. `rate_limit` includes the Codex
+  quota error returned during credential resolution.
+- An allowlist restricts existing turn recovery; it does not make every error on the list
+  retryable. Unclassified failures don't authorize a switch. Same-provider retries, credential
+  pool rotation, and existing failure notices still apply.
+- Auxiliary tasks that borrow the main fallback chain honor its reason policy. A task-specific
+  chain using the same primary route also honors the policy; an independently routed task keeps
+  its own chain.
 
 Set the routes without hand-editing YAML (the command replaces the whole route list):
 

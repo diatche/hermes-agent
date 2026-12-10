@@ -1122,11 +1122,9 @@ def resolve_runtime_with_fallback(config: Optional[Dict[str, Any]], *, requested
                                   ) -> tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
     """``resolve_runtime_provider`` plus resolution-time fallback: ``(runtime, fallback_entry_or_None)``.
 
-    Only an ``AuthError`` from the primary (missing/expired credentials, exhausted quota, cooled-down pool)
-    walks ``get_fallback_chain(config)`` in order and returns the first entry that resolves — the single
-    resolution-time walker shared by the gateway and oneshot. ``ValueError``/other errors are genuine
-    misconfiguration (unknown ``--provider`` ...) and propagate unchanged, so a typo is never silently
-    rerouted onto a provider the operator did not ask for. When every entry fails, the *primary* error is
+    Without a reason policy, only ``AuthError`` triggers fallback. A selective policy can admit
+    classified transport or provider errors, but not unclassified configuration errors. The
+    first permitted entry that resolves wins. When every entry fails, the *primary* error is
     re-raised: a fallback entry's failure is not what the operator configured first (#81209). The entry's
     ``model`` is the model the caller must send.
     """
@@ -1134,8 +1132,14 @@ def resolve_runtime_with_fallback(config: Optional[Dict[str, Any]], *, requested
     try:
         return resolve_runtime_provider(requested=requested, target_model=target_model,
                                         explicit_base_url=explicit_base_url, explicit_api_key=explicit_api_key), None
-    except AuthError as primary_exc:
-        from hermes_cli.fallback_config import effective_runtime_provider, select_fallback_chain, resolve_entry_api_key
+    except Exception as primary_exc:
+        from hermes_cli.fallback_config import (
+            effective_runtime_provider, resolve_entry_api_key, runtime_fallback_candidates, select_fallback_chain,
+        )
+        if not isinstance(primary_exc, AuthError) and not (
+            "fallback_on" in (config or {}) or (config or {}).get("fallback_routes")
+        ):
+            raise
         primary_provider = resolve_requested_provider(requested)
         if primary_provider == "auto":
             primary_provider = getattr(primary_exc, "provider", None) or primary_provider
@@ -1145,7 +1149,8 @@ def resolve_runtime_with_fallback(config: Optional[Dict[str, Any]], *, requested
             from hermes_cli.fallback_config import matching_fallback_route
             if not matching_fallback_route(config, primary_provider, target_model):
                 raise
-        for entry in select_fallback_chain(config, primary_provider, target_model):
+        chain = select_fallback_chain(config, primary_provider, target_model)
+        for entry in runtime_fallback_candidates(chain, primary_exc, legacy_allowed=isinstance(primary_exc, AuthError)):
             provider = (entry.get("provider") or "").strip().lower()
             model = (entry.get("model") or "").strip()
             if not provider or not model:
@@ -1170,7 +1175,7 @@ def resolve_runtime_with_fallback(config: Optional[Dict[str, Any]], *, requested
                 runtime["_fallback_primary_route"] = (primary_provider, target_model)
             # A rate-limit/quota cap is transient (credentials are fine, re-auth cannot help); the log must not
             # mislabel it as an auth failure (#32790).
-            logger.warning("Primary provider %s (%s). Falling back to %s/%s",
-                           primary_failure_wording(primary_exc)[0], primary_exc, provider, model)
+            why = primary_failure_wording(primary_exc)[0] if isinstance(primary_exc, AuthError) else "resolution failed"
+            logger.warning("Primary provider %s (%s). Falling back to %s/%s", why, primary_exc, provider, model)
             return runtime, entry
         raise primary_exc

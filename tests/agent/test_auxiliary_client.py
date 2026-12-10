@@ -1863,6 +1863,7 @@ class TestAuxiliaryFallbackLayering:
             "compression",
             "ollama-cloud",
             reason="provider unavailable",
+            policy_model="deepseek-v4-flash:cloud",
         )
 
 
