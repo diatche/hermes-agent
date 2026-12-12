@@ -108,7 +108,7 @@ def test_fetch_from_api_keeps_supported_in_api_false_models(monkeypatch):
     assert "gpt-5-internal" not in models
 
 
-@pytest.mark.parametrize("base", ["gpt-6-astra", "gpt-6.2-astra"])
+@pytest.mark.parametrize("base", ["gpt-6-astra", "gpt-6.2-astra", "gpt-6.3-astra"])
 def test_astra_requires_live_codex_account_discovery(monkeypatch, tmp_path, base):
     """Cached/configured Astra names must not manufacture current OAuth entitlement."""
     from hermes_cli import codex_models
